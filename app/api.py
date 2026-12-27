@@ -6,20 +6,21 @@ from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.db import get_db
 from app.models import (
-    CrossVerification, DocStatus, Document, Invoice, InvoiceStatus, Page, ValidationIssue,
+    CrossVerification, DocStatus, Document, Invoice, InvoiceStatus, Page, SavedInvoiceTemplate, ValidationIssue,
 )
 from app.pipeline.crossverify import cross_verify
 from app.pipeline.detect import detect_file_kind
 from app.pipeline.errors import PipelineError
 from app.schemas import (
     CreateInvoiceIn, CrossVerifyIn, CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut,
-    InvoiceCorrection, InvoiceOut, PageOut, ResultsOut, SearchResponse, StatsOut, UploadResult,
+    InvoiceCorrection, InvoiceOut, PageOut, ResultsOut, SavedTemplateIn, SavedTemplateOut,
+    SavedTemplatePatch, SearchResponse, StatsOut, UploadResult,
 )
 from app.security import require_api_key
 from app.services import processing
@@ -241,6 +242,72 @@ def generate_invoice(body: CreateInvoiceIn, background: BackgroundTasks, db: Ses
         file_type="pdf",
         duplicate_of_id=dup,
     )
+
+
+@router.get("/invoice-templates", response_model=list[SavedTemplateOut], summary="List saved custom invoice designs")
+def list_saved_templates(db: Session = Depends(get_db)):
+    rows = db.scalars(
+        select(SavedInvoiceTemplate).order_by(
+            SavedInvoiceTemplate.is_default.desc(),
+            SavedInvoiceTemplate.updated_at.desc(),
+        )
+    ).all()
+    return [SavedTemplateOut.model_validate(r) for r in rows]
+
+
+@router.post("/invoice-templates", response_model=SavedTemplateOut, status_code=201,
+             summary="Save a custom invoice design")
+def create_saved_template(body: SavedTemplateIn, db: Session = Depends(get_db)):
+    if body.is_default:
+        db.execute(update(SavedInvoiceTemplate).values(is_default=False))
+    tpl = SavedInvoiceTemplate(
+        name=body.name.strip(),
+        mode=body.mode,
+        design_config=body.design_config,
+        custom_html=body.custom_html,
+        is_default=body.is_default,
+    )
+    db.add(tpl)
+    db.commit()
+    db.refresh(tpl)
+    return SavedTemplateOut.model_validate(tpl)
+
+
+@router.patch("/invoice-templates/{template_id}", response_model=SavedTemplateOut,
+              summary="Update or set default for a saved custom invoice design")
+def update_saved_template(template_id: str, body: SavedTemplatePatch, db: Session = Depends(get_db)):
+    tpl = db.get(SavedInvoiceTemplate, template_id)
+    if tpl is None:
+        raise HTTPException(404, "Saved template not found")
+    if body.is_default is True:
+        db.execute(
+            update(SavedInvoiceTemplate)
+            .where(SavedInvoiceTemplate.id != template_id)
+            .values(is_default=False)
+        )
+    if body.name is not None:
+        tpl.name = body.name.strip()
+    if body.mode is not None:
+        tpl.mode = body.mode
+    if body.design_config is not None:
+        tpl.design_config = body.design_config
+    if body.custom_html is not None:
+        tpl.custom_html = body.custom_html
+    if body.is_default is not None:
+        tpl.is_default = body.is_default
+    db.commit()
+    db.refresh(tpl)
+    return SavedTemplateOut.model_validate(tpl)
+
+
+@router.delete("/invoice-templates/{template_id}", summary="Delete a saved custom invoice design")
+def delete_saved_template(template_id: str, db: Session = Depends(get_db)):
+    tpl = db.get(SavedInvoiceTemplate, template_id)
+    if tpl is None:
+        raise HTTPException(404, "Saved template not found")
+    db.delete(tpl)
+    db.commit()
+    return {"deleted": template_id}
 
 
 @router.get("/invoices/{invoice_id}", response_model=InvoiceOut)

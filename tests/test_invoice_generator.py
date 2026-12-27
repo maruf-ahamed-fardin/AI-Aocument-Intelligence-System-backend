@@ -122,3 +122,52 @@ def test_generate_endpoint_download_and_save():
         assert data["accepted"] is True
         assert data["file_type"] == "pdf"
         assert data["document_id"]
+
+
+def test_saved_invoice_templates_crud():
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/api/invoice-templates",
+            json={
+                "name": "Agency Dark",
+                "mode": "visual",
+                "design_config": {"presetId": "linear", "accentColor": "#5e6ad2"},
+                "is_default": True,
+            },
+        )
+        assert r1.status_code == 201
+        t1 = r1.json()
+        assert t1["is_default"] is True
+
+        r2 = client.post(
+            "/api/invoice-templates",
+            json={
+                "name": "Custom HTML",
+                "mode": "html",
+                "design_config": {"presetId": "vercel"},
+                "custom_html": "<html><body>{{invoice_number}}</body></html>",
+                "is_default": False,
+            },
+        )
+        assert r2.status_code == 201
+        t2 = r2.json()
+
+        r_patch = client.patch(
+            f"/api/invoice-templates/{t2['id']}",
+            json={"name": "My Default HTML", "is_default": True},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["name"] == "My Default HTML"
+        assert r_patch.json()["is_default"] is True
+
+        r_list = client.get("/api/invoice-templates")
+        assert r_list.status_code == 200
+        items = r_list.json()
+        assert len(items) == 2
+        assert items[0]["id"] == t2["id"]
+        assert items[0]["is_default"] is True
+        assert items[1]["is_default"] is False
+
+        r_del = client.delete(f"/api/invoice-templates/{t1['id']}")
+        assert r_del.status_code == 200
+        assert len(client.get("/api/invoice-templates").json()) == 1

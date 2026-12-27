@@ -235,3 +235,18 @@ class LLMCache(Base):
     model: Mapped[str] = mapped_column(String(64))
     response: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class SavedInvoiceTemplate(Base):
+    """User-customized invoice design presets (visual mix, watermark, or custom HTML)."""
+
+    __tablename__ = "saved_invoice_templates"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(128))
+    mode: Mapped[str] = mapped_column(String(16), default="visual")  # visual | html
+    design_config: Mapped[dict] = mapped_column(JSON, default=dict)
+    custom_html: Mapped[str | None] = mapped_column(Text)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)

@@ -167,6 +167,35 @@ class CreateInvoiceIn(BaseModel):
     watermark_style: str = Field(default="diagonal", pattern="^(diagonal|stamp)$")
 
 
+class SavedTemplateIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    mode: str = Field(default="visual", pattern="^(visual|html)$")
+    design_config: dict = Field(default_factory=dict)
+    custom_html: str | None = Field(default=None, max_length=150_000)
+    is_default: bool = False
+
+
+class SavedTemplatePatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    mode: str | None = Field(default=None, pattern="^(visual|html)$")
+    design_config: dict | None = None
+    custom_html: str | None = Field(default=None, max_length=150_000)
+    is_default: bool | None = None
+
+
+class SavedTemplateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    mode: str
+    design_config: dict
+    custom_html: str | None = None
+    is_default: bool
+    created_at: datetime
+    updated_at: datetime
+
+
 class InvoiceCorrection(BaseModel):
     reviewer: str | None = Field(default=None, max_length=128)
     fields: dict[str, str | None] = Field(default_factory=dict,
