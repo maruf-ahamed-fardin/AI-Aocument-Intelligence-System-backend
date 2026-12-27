@@ -1,0 +1,77 @@
+"""Tests for the vector PDF invoice generator and /api/invoices/generate endpoint."""
+from decimal import Decimal
+
+import fitz
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.schemas import CreateInvoiceIn, CreateInvoiceLineIn
+from app.services.invoice_pdf import compute_invoice_totals, render_invoice_pdf
+
+
+def _sample_payload(save: bool = False) -> dict:
+    return {
+        "invoice_number": "INV-2026-042",
+        "invoice_date": "2026-12-27",
+        "due_date": "2027-01-10",
+        "currency": "USD",
+        "supplier_name": "Northstar Studio LLC",
+        "supplier_details": "100 Market St, Suite 400\nbilling@northstar.test",
+        "customer_name": "Acme Robotics Inc.",
+        "customer_details": "55 Howard St\nap@acmerobotics.test",
+        "tax_rate": "10",
+        "notes": "Net 14 days. Wire transfer preferred.",
+        "line_items": [
+            {"description": "UI Design Sprint", "quantity": "2", "unit_price": "1500.00"},
+            {"description": "Cloud Architecture Review", "quantity": "1.5", "unit_price": "400.00"},
+        ],
+        "save_to_documents": save,
+    }
+
+
+def test_compute_invoice_totals_exact_decimal():
+    payload = CreateInvoiceIn(
+        invoice_number="INV-1",
+        invoice_date="2026-12-27",
+        currency="USD",
+        supplier_name="Supplier",
+        customer_name="Customer",
+        tax_rate=Decimal("7.5"),
+        line_items=[
+            CreateInvoiceLineIn(description="Item A", quantity=Decimal("3"), unit_price=Decimal("10.10")),
+            CreateInvoiceLineIn(description="Item B", quantity=Decimal("1"), unit_price=Decimal("19.70")),
+        ],
+    )
+    totals = compute_invoice_totals(payload)
+    assert totals.subtotal == Decimal("50.00")
+    assert totals.tax == Decimal("3.75")
+    assert totals.total == Decimal("53.75")
+
+
+def test_render_invoice_pdf_contains_searchable_text():
+    payload = CreateInvoiceIn.model_validate(_sample_payload())
+    pdf_bytes = render_invoice_pdf(payload)
+    assert pdf_bytes.startswith(b"%PDF-")
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    full_text = "\n".join(page.get_text("text") for page in doc)
+    doc.close()
+    assert "INV-2026-042" in full_text
+    assert "Northstar Studio LLC" in full_text
+    assert "Acme Robotics Inc." in full_text
+    assert "3,960.00" in full_text
+
+
+def test_generate_endpoint_download_and_save():
+    with TestClient(app) as client:
+        r_dl = client.post("/api/invoices/generate", json=_sample_payload(save=False))
+        assert r_dl.status_code == 200
+        assert r_dl.headers["content-type"] == "application/pdf"
+        assert r_dl.content.startswith(b"%PDF-")
+        assert "INV-2026-042.pdf" in r_dl.headers.get("content-disposition", "")
+
+        r_save = client.post("/api/invoices/generate", json=_sample_payload(save=True))
+        assert r_save.status_code == 200
+        data = r_save.json()
+        assert data["accepted"] is True
+        assert data["file_type"] == "pdf"
+        assert data["document_id"]

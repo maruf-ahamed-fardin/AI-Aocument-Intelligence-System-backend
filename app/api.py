@@ -18,11 +18,12 @@ from app.pipeline.crossverify import cross_verify
 from app.pipeline.detect import detect_file_kind
 from app.pipeline.errors import PipelineError
 from app.schemas import (
-    CrossVerifyIn, CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut, InvoiceCorrection, InvoiceOut,
-    PageOut, ResultsOut, SearchResponse, StatsOut, UploadResult,
+    CreateInvoiceIn, CrossVerifyIn, CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut,
+    InvoiceCorrection, InvoiceOut, PageOut, ResultsOut, SearchResponse, StatsOut, UploadResult,
 )
 from app.security import require_api_key
 from app.services import processing
+from app.services.invoice_pdf import render_invoice_pdf
 from app.services.review import apply_correction
 from app.services.search import Filters, search
 from app.storage import LocalStorage, get_storage
@@ -199,6 +200,49 @@ def reprocess_failed(background: BackgroundTasks, db: Session = Depends(get_db))
 
 
 # ---------------- invoices ----------------
+@router.post("/invoices/generate", summary="Generate a PDF invoice (download or save to documents)")
+def generate_invoice(body: CreateInvoiceIn, background: BackgroundTasks, db: Session = Depends(get_db)):
+    pdf_bytes = render_invoice_pdf(body)
+    base = _safe_name(body.invoice_number)
+    filename = base if base.lower().endswith(".pdf") else f"{base}.pdf"
+    if not body.save_to_documents:
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    dup = db.scalar(select(Document.id).where(Document.sha256 == sha).order_by(Document.created_at).limit(1))
+    doc = Document(
+        filename=filename,
+        stored_path="",
+        file_type="pdf",
+        mime_type="application/pdf",
+        size_bytes=len(pdf_bytes),
+        sha256=sha,
+        duplicate_of_id=dup,
+    )
+    db.add(doc)
+    db.flush()
+    doc.stored_path = get_storage().save(f"{doc.id}.pdf", pdf_bytes)
+    processing.log_event(
+        db,
+        doc.id,
+        "upload",
+        "succeeded",
+        f"generated pdf, {len(pdf_bytes)} bytes" + (f"; duplicate of {dup}" if dup else ""),
+    )
+    db.commit()
+    enqueue(doc.id, background)
+    return UploadResult(
+        filename=filename,
+        accepted=True,
+        document_id=doc.id,
+        file_type="pdf",
+        duplicate_of_id=dup,
+    )
+
+
 @router.get("/invoices/{invoice_id}", response_model=InvoiceOut)
 def get_invoice(invoice_id: str, db: Session = Depends(get_db)):
     inv = db.get(Invoice, invoice_id)

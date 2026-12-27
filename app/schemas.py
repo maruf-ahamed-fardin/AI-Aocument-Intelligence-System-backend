@@ -141,6 +141,27 @@ class LineItemIn(BaseModel):
     amount: str | None = None
 
 
+class CreateInvoiceLineIn(BaseModel):
+    description: str = Field(..., min_length=1, max_length=500)
+    quantity: Decimal = Field(default=Decimal("1"), gt=0)
+    unit_price: Decimal = Field(..., ge=0)
+
+
+class CreateInvoiceIn(BaseModel):
+    invoice_number: str = Field(..., min_length=1, max_length=128)
+    invoice_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    due_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+    supplier_name: str = Field(..., min_length=1, max_length=512)
+    supplier_details: str | None = Field(default=None, max_length=500)
+    customer_name: str = Field(..., min_length=1, max_length=512)
+    customer_details: str | None = Field(default=None, max_length=500)
+    tax_rate: Decimal = Field(default=Decimal("0"), ge=0, le=100)
+    notes: str | None = Field(default=None, max_length=1000)
+    line_items: list[CreateInvoiceLineIn] = Field(..., min_length=1, max_length=100)
+    save_to_documents: bool = False
+
+
 class InvoiceCorrection(BaseModel):
     reviewer: str | None = Field(default=None, max_length=128)
     fields: dict[str, str | None] = Field(default_factory=dict,
