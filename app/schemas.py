@@ -160,6 +160,11 @@ class CreateInvoiceIn(BaseModel):
     notes: str | None = Field(default=None, max_length=1000)
     line_items: list[CreateInvoiceLineIn] = Field(..., min_length=1, max_length=100)
     save_to_documents: bool = False
+    rendered_html: str | None = Field(default=None, max_length=150_000)
+    watermark_enabled: bool = False
+    watermark_text: str | None = Field(default=None, max_length=80)
+    watermark_opacity: float = Field(default=0.08, ge=0.02, le=0.35)
+    watermark_style: str = Field(default="diagonal", pattern="^(diagonal|stamp)$")
 
 
 class InvoiceCorrection(BaseModel):

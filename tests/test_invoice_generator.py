@@ -1,16 +1,20 @@
-"""Tests for the vector PDF invoice generator and /api/invoices/generate endpoint."""
+"""Tests for the vector PDF invoice generator, HTML sanitization, and vector watermarks."""
 from decimal import Decimal
 
-import fitz
+import pymupdf
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app.schemas import CreateInvoiceIn, CreateInvoiceLineIn
-from app.services.invoice_pdf import compute_invoice_totals, render_invoice_pdf
+from app.services.invoice_pdf import (
+    compute_invoice_totals,
+    render_invoice_pdf,
+    sanitize_invoice_html,
+)
 
 
-def _sample_payload(save: bool = False) -> dict:
-    return {
+def _sample_payload(save: bool = False, **extra) -> dict:
+    base = {
         "invoice_number": "INV-2026-042",
         "invoice_date": "2026-12-27",
         "due_date": "2027-01-10",
@@ -27,6 +31,8 @@ def _sample_payload(save: bool = False) -> dict:
         ],
         "save_to_documents": save,
     }
+    base.update(extra)
+    return base
 
 
 def test_compute_invoice_totals_exact_decimal():
@@ -48,11 +54,52 @@ def test_compute_invoice_totals_exact_decimal():
     assert totals.total == Decimal("53.75")
 
 
+def test_sanitize_invoice_html_strips_dangerous_content():
+    dirty = (
+        '<html><body><script>alert(1)</script>'
+        '<img src="https://evil.example/x.png" onerror="alert(2)">'
+        '<!--WM_START--><div>OLD WM</div><!--WM_END-->'
+        '<div style="color:#111">Safe Invoice</div></body></html>'
+    )
+    clean = sanitize_invoice_html(dirty)
+    assert "<script" not in clean.lower()
+    assert "onerror" not in clean.lower()
+    assert "evil.example" not in clean.lower()
+    assert "OLD WM" not in clean
+    assert "Safe Invoice" in clean
+
+
+def test_render_invoice_pdf_with_html_and_watermark():
+    html = (
+        "<html><body style='font-family:sans-serif;color:#111'>"
+        "<div style='background:#111318;color:#fff;padding:18px'>"
+        "<h1>NORTHSTAR STUDIO</h1><p>INV-2026-042</p></div>"
+        "<p>Total: USD 3,960.00</p></body></html>"
+    )
+    payload = CreateInvoiceIn.model_validate(
+        _sample_payload(
+            rendered_html=html,
+            watermark_enabled=True,
+            watermark_text="CONFIDENTIAL",
+            watermark_opacity=0.1,
+            watermark_style="diagonal",
+        )
+    )
+    pdf_bytes = render_invoice_pdf(payload)
+    assert pdf_bytes.startswith(b"%PDF-")
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    full_text = "\n".join(page.get_text("text") for page in doc)
+    doc.close()
+    assert "INV-2026-042" in full_text
+    assert "3,960.00" in full_text
+    assert "CONFIDENTIAL" in full_text
+
+
 def test_render_invoice_pdf_contains_searchable_text():
     payload = CreateInvoiceIn.model_validate(_sample_payload())
     pdf_bytes = render_invoice_pdf(payload)
     assert pdf_bytes.startswith(b"%PDF-")
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     full_text = "\n".join(page.get_text("text") for page in doc)
     doc.close()
     assert "INV-2026-042" in full_text
