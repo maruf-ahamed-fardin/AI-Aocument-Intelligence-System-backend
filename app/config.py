@@ -44,6 +44,17 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     rate_limit_per_minute: int = 120
 
+    # Observability
+    log_format: str = "text"  # "text" or "json"
+    sentry_dsn: str | None = None
+
+    # Storage backend ("local" or "s3")
+    storage_backend: str = "local"
+    s3_bucket: str | None = None
+    s3_endpoint_url: str | None = None
+    s3_region: str = "us-east-1"
+    s3_prefix: str = "documents"
+
     @property
     def is_postgres(self) -> bool:
         return self.database_url.startswith("postgresql")

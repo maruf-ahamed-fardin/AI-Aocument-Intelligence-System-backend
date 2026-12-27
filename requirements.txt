@@ -7,6 +7,7 @@ pydantic-settings==2.16.4
 
 # Database / queue
 SQLAlchemy==2.1.10
+alembic>=1.14.0
 psycopg[binary]==3.3.10
 pgvector==0.5.1
 celery==5.7.0

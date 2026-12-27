@@ -27,6 +27,7 @@ from app.pipeline.pdf import is_scanned, open_pdf, page_text, render_page
 from app.pipeline.segment import segment_pages
 from app.pipeline.spreadsheet import map_invoices, read_spreadsheet, sheet_to_text
 from app.pipeline.validate import needs_review, validate_invoice
+from app.storage import get_storage
 
 log = logging.getLogger(__name__)
 SPREADSHEET_TYPES = {"xlsx", "xls", "csv"}
@@ -90,31 +91,33 @@ def start_processing(doc_id: str) -> list[list[int]] | None:
 
         need_ocr: list[int] = []
         pages: list[Page] = []
-        if file_type == "pdf":
-            pdf = open_pdf(path)
-            for i in range(pdf.page_count):
-                text = page_text(pdf, i)
-                scanned = is_scanned(text)
-                pages.append(Page(document_id=doc_id, page_number=i + 1, method="text" if not scanned else "pending",
-                                  text="" if scanned else text, needs_ocr=scanned))
-                if scanned:
+        with get_storage().local_path(path) as local_file:
+            local_str = str(local_file)
+            if file_type == "pdf":
+                pdf = open_pdf(local_str)
+                for i in range(pdf.page_count):
+                    text = page_text(pdf, i)
+                    scanned = is_scanned(text)
+                    pages.append(Page(document_id=doc_id, page_number=i + 1, method="text" if not scanned else "pending",
+                                      text="" if scanned else text, needs_ocr=scanned))
+                    if scanned:
+                        need_ocr.append(i + 1)
+                count = pdf.page_count
+                pdf.close()
+            elif file_type == "image":
+                frames = ocr_mod.load_image_frames(local_str)
+                count = len(frames)
+                for i in range(count):
+                    pages.append(Page(document_id=doc_id, page_number=i + 1, method="pending", text="", needs_ocr=True))
                     need_ocr.append(i + 1)
-            count = pdf.page_count
-            pdf.close()
-        elif file_type == "image":
-            frames = ocr_mod.load_image_frames(path)
-            count = len(frames)
-            for i in range(count):
-                pages.append(Page(document_id=doc_id, page_number=i + 1, method="pending", text="", needs_ocr=True))
-                need_ocr.append(i + 1)
-        elif file_type in SPREADSHEET_TYPES:
-            sheets = read_spreadsheet(path, file_type)
-            count = len(sheets)
-            for i, sh in enumerate(sheets, start=1):
-                pages.append(Page(document_id=doc_id, page_number=i, sheet_name=sh.name, method="spreadsheet",
-                                  text=sheet_to_text(sh)))
-        else:
-            raise PipelineError(f"Unsupported file type {file_type}")
+            elif file_type in SPREADSHEET_TYPES:
+                sheets = read_spreadsheet(local_str, file_type)
+                count = len(sheets)
+                for i, sh in enumerate(sheets, start=1):
+                    pages.append(Page(document_id=doc_id, page_number=i, sheet_name=sh.name, method="spreadsheet",
+                                      text=sheet_to_text(sh)))
+            else:
+                raise PipelineError(f"Unsupported file type {file_type}")
 
         with session_scope() as db:
             db.add_all(pages)
@@ -142,21 +145,23 @@ def ocr_pages(doc_id: str, page_numbers: list[int]) -> None:
             return
         file_type, path = doc.file_type, doc.stored_path
 
-    frames = ocr_mod.load_image_frames(path) if file_type == "image" else None
-    pdf = open_pdf(path) if file_type == "pdf" else None
-    results: dict[int, tuple[str, float | None, str]] = {}
-    failures = 0
-    for n in page_numbers:
-        try:
-            image = frames[n - 1] if frames is not None else render_page(pdf, n - 1)
-            r = ocr_mod.ocr_image(image)
-            results[n] = (r.text, r.confidence, r.method)
-        except Exception as exc:
-            failures += 1
-            log.warning("OCR failed for %s page %s: %s", doc_id, n, exc)
-            results[n] = ("", None, "failed")
-    if pdf is not None:
-        pdf.close()
+    with get_storage().local_path(path) as local_file:
+        local_str = str(local_file)
+        frames = ocr_mod.load_image_frames(local_str) if file_type == "image" else None
+        pdf = open_pdf(local_str) if file_type == "pdf" else None
+        results: dict[int, tuple[str, float | None, str]] = {}
+        failures = 0
+        for n in page_numbers:
+            try:
+                image = frames[n - 1] if frames is not None else render_page(pdf, n - 1)
+                r = ocr_mod.ocr_image(image)
+                results[n] = (r.text, r.confidence, r.method)
+            except Exception as exc:
+                failures += 1
+                log.warning("OCR failed for %s page %s: %s", doc_id, n, exc)
+                results[n] = ("", None, "failed")
+        if pdf is not None:
+            pdf.close()
 
     with session_scope() as db:
         for n, (text, conf, method) in results.items():
@@ -178,7 +183,8 @@ def ocr_pages(doc_id: str, page_numbers: list[int]) -> None:
 def _extract_all(doc: Document, pages: list[Page]) -> list[tuple[ExtractedInvoice, int, int, str | None]]:
     items: list[tuple[ExtractedInvoice, int, int, str | None]] = []
     if doc.file_type in SPREADSHEET_TYPES:
-        sheets = read_spreadsheet(doc.stored_path, doc.file_type)
+        with get_storage().local_path(doc.stored_path) as local_file:
+            sheets = read_spreadsheet(str(local_file), doc.file_type)
         # A workbook often has a header sheet (one row per invoice) and a line-item sheet keyed by
         # invoice number: rows with the same number across sheets are one invoice.
         merged: dict[str, tuple] = {}

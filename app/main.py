@@ -1,18 +1,22 @@
-import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from app.api import router
 from app.config import get_settings
-from app.db import init_db
+from app.db import get_db, init_db
+from app.models import Document
+from app.observability import configure_logging, init_sentry, render_metrics
 from app.pipeline.ocr import tesseract_available
-from app.security import RateLimitMiddleware, SecurityHeadersMiddleware
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+from app.security import RateLimitMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware
 
 settings = get_settings()
+configure_logging(settings.log_format)
+init_sentry(settings.sentry_dsn)
 
 
 @asynccontextmanager
@@ -29,11 +33,13 @@ app = FastAPI(
 )
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(RequestIdMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
     allow_methods=["GET", "POST", "PATCH"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type", "X-API-Key", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
 app.include_router(router)
 
@@ -43,7 +49,17 @@ def health() -> dict:
     return {
         "status": "ok",
         "database": "postgresql" if settings.is_postgres else "sqlite",
+        "storage": settings.storage_backend,
         "llm": settings.gemini_model if settings.llm_available else "disabled",
         "tesseract": tesseract_available(),
         "queue": "inline" if settings.celery_eager else "celery",
     }
+
+
+@app.get("/metrics", tags=["health"], include_in_schema=False)
+def metrics(db: Session = Depends(get_db)) -> PlainTextResponse:
+    by_status = dict(db.execute(select(Document.status, func.count()).group_by(Document.status)).all())
+    return PlainTextResponse(
+        render_metrics(by_status),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )

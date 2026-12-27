@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -25,6 +25,7 @@ from app.security import require_api_key
 from app.services import processing
 from app.services.review import apply_correction
 from app.services.search import Filters, search
+from app.storage import LocalStorage, get_storage
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
 CHUNK = 1024 * 1024
@@ -96,9 +97,8 @@ async def upload_documents(background: BackgroundTasks, files: list[UploadFile] 
                        size_bytes=len(data), sha256=sha, duplicate_of_id=dup)
         db.add(doc)
         db.flush()
-        path = s.storage_dir / f"{doc.id}{kind.extension}"
-        path.write_bytes(data)
-        doc.stored_path = str(path)
+        storage = get_storage()
+        doc.stored_path = storage.save(f"{doc.id}{kind.extension}", data)
         processing.log_event(db, doc.id, "upload", "succeeded",
                              f"{kind.file_type}, {len(data)} bytes" + (f"; duplicate of {dup}" if dup else ""))
         results.append(UploadResult(filename=name, accepted=True, document_id=doc.id, file_type=kind.file_type,
@@ -153,10 +153,23 @@ def get_pages(doc_id: str, db: Session = Depends(get_db)):
 @router.get("/documents/{doc_id}/file", summary="Download the original file")
 def get_file(doc_id: str, db: Session = Depends(get_db)):
     doc = _get_doc(db, doc_id)
-    path = Path(doc.stored_path)
-    if not path.exists():
+    storage = get_storage()
+    if not storage.exists(doc.stored_path):
         raise HTTPException(404, "File missing from storage")
-    return FileResponse(path, media_type=doc.mime_type, filename=doc.filename, content_disposition_type="inline")
+    if isinstance(storage, LocalStorage):
+        return FileResponse(
+            Path(doc.stored_path),
+            media_type=doc.mime_type,
+            filename=doc.filename,
+            content_disposition_type="inline",
+        )
+    data = storage.read_bytes(doc.stored_path)
+    safe_filename = doc.filename.replace('"', "_")
+    return Response(
+        content=data,
+        media_type=doc.mime_type,
+        headers={"Content-Disposition": f'inline; filename="{safe_filename}"'},
+    )
 
 
 @router.post("/documents/{doc_id}/reprocess", response_model=DocumentOut, status_code=202,
