@@ -12,18 +12,24 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import get_db
 from app.models import (
-    CrossVerification, DocStatus, Document, Invoice, InvoiceStatus, Page, SavedInvoiceTemplate, ValidationIssue,
+    CrossVerification, DocStatus, Document, Invoice, InvoiceStatus, Page,
+    SavedCatalogItem, SavedInvoiceTemplate, SavedParty, ThreeWayMatch, ValidationIssue,
 )
 from app.pipeline.crossverify import cross_verify
 from app.pipeline.detect import detect_file_kind
 from app.pipeline.errors import PipelineError
+from app.pipeline.threeway import three_way_match
 from app.schemas import (
-    CreateInvoiceIn, CrossVerifyIn, CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut,
-    InvoiceCorrection, InvoiceOut, PageOut, ResultsOut, SavedTemplateIn, SavedTemplateOut,
-    SavedTemplatePatch, SearchResponse, StatsOut, UploadResult,
+    AnalyticsOut, ChatRequestIn, ChatResponseOut, CreateInvoiceIn, CrossVerifyIn, CrossVerifyOut,
+    DocumentDetail, DocumentList, DocumentOut, DocumentRolePatch, InvoiceCorrection, InvoiceOut,
+    PageOut, ResultsOut, SavedCatalogItemIn, SavedCatalogItemOut, SavedPartyIn, SavedPartyOut,
+    SavedTemplateIn, SavedTemplateOut, SavedTemplatePatch, SearchResponse, StatsOut,
+    ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
 )
 from app.security import require_api_key
 from app.services import processing
+from app.services.analytics import compute_analytics, export_invoices
+from app.services.copilot import ask_copilot
 from app.services.invoice_pdf import render_invoice_pdf
 from app.services.review import apply_correction
 from app.services.search import Filters, search
@@ -134,6 +140,16 @@ def list_documents(status_: str | None = Query(None, alias="status"), file_type:
 @router.get("/documents/{doc_id}", response_model=DocumentDetail, summary="Processing status and history")
 def get_document(doc_id: str, db: Session = Depends(get_db)):
     return _doc_out(db, _get_doc(db, doc_id), detail=True)
+
+
+@router.patch("/documents/{doc_id}/role", response_model=DocumentOut,
+              summary="Tag a document role (invoice, purchase_order, or receipt)")
+def set_document_role(doc_id: str, body: DocumentRolePatch, db: Session = Depends(get_db)):
+    doc = _get_doc(db, doc_id)
+    doc.doc_role = body.doc_role
+    db.commit()
+    db.refresh(doc)
+    return _doc_out(db, doc)
 
 
 @router.get("/documents/{doc_id}/results", response_model=ResultsOut, summary="Extracted invoices")
@@ -310,6 +326,33 @@ def delete_saved_template(template_id: str, db: Session = Depends(get_db)):
     return {"deleted": template_id}
 
 
+@router.get("/invoices/export", summary="Export filtered invoices as CSV or styled multi-sheet Excel (.xlsx)")
+def export_invoices_route(
+    format_: str = Query("xlsx", alias="format", pattern="^(csv|xlsx)$"),
+    supplier: str | None = None,
+    customer: str | None = None,
+    status_: str | None = Query(None, alias="status"),
+    currency: str | None = None,
+    file_type: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    min_total: Decimal | None = None,
+    max_total: Decimal | None = None,
+    db: Session = Depends(get_db),
+):
+    filters = Filters(
+        supplier=supplier, customer=customer, status=status_, currency=currency,
+        file_type=file_type, date_from=date_from, date_to=date_to,
+        min_total=min_total, max_total=max_total,
+    )
+    payload, media_type, filename = export_invoices(db, format_, filters)
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/invoices/{invoice_id}", response_model=InvoiceOut)
 def get_invoice(invoice_id: str, db: Session = Depends(get_db)):
     inv = db.get(Invoice, invoice_id)
@@ -390,3 +433,122 @@ def stats(db: Session = Depends(get_db)):
         avg_processing_ms=db.scalar(select(func.avg(Document.processing_ms))
                                     .where(Document.processing_ms.is_not(None))),
     )
+
+
+# ---------------- analytics ----------------
+@router.get("/analytics", response_model=AnalyticsOut, summary="Spend analytics and validation health metrics")
+def get_analytics(
+    date_from: str | None = None,
+    date_to: str | None = None,
+    currency: str | None = None,
+    db: Session = Depends(get_db),
+):
+    return AnalyticsOut.model_validate(compute_analytics(db, date_from=date_from, date_to=date_to, currency=currency))
+
+
+# ---------------- ask docdesk copilot ----------------
+@router.post("/chat", response_model=ChatResponseOut, summary="Ask DocDesk AI financial copilot with citations")
+def chat_copilot(body: ChatRequestIn, db: Session = Depends(get_db)):
+    history = [{"role": t.role, "content": t.content} for t in body.history]
+    result = ask_copilot(db, body.question, history=history, currency=body.currency)
+    return ChatResponseOut.model_validate(result)
+
+
+# ---------------- 3-way matching ----------------
+@router.post("/three-way-match", response_model=ThreeWayMatchOut,
+             summary="Run 3-way AP match: Purchase Order vs Delivery Receipt vs Vendor Invoice")
+def run_three_way_match(body: ThreeWayMatchIn, db: Session = Depends(get_db)):
+    po_doc = _get_doc(db, body.po_document_id)
+    rec_doc = _get_doc(db, body.receipt_document_id)
+    inv_doc = _get_doc(db, body.invoice_document_id)
+    for d in (po_doc, rec_doc, inv_doc):
+        if d.status not in (DocStatus.completed.value, DocStatus.needs_review.value):
+            raise HTTPException(409, f"Document {d.filename} is not processed yet (status {d.status})")
+    result = three_way_match(
+        _invoice_dicts(db, po_doc.id),
+        _invoice_dicts(db, rec_doc.id),
+        _invoice_dicts(db, inv_doc.id),
+    )
+    twm = ThreeWayMatch(
+        po_document_id=po_doc.id,
+        receipt_document_id=rec_doc.id,
+        invoice_document_id=inv_doc.id,
+        status=result["status"],
+        summary=result["summary"],
+        result=result,
+    )
+    db.add(twm)
+    db.commit()
+    db.refresh(twm)
+    return ThreeWayMatchOut.model_validate(twm, from_attributes=True)
+
+
+@router.get("/three-way-match", response_model=list[ThreeWayMatchOut], summary="Previous 3-way matches")
+def list_three_way_matches(limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_db)):
+    rows = db.scalars(select(ThreeWayMatch).order_by(ThreeWayMatch.created_at.desc()).limit(limit)).all()
+    return [ThreeWayMatchOut.model_validate(r, from_attributes=True) for r in rows]
+
+
+# ---------------- saved parties (suppliers & customers) ----------------
+@router.get("/parties", response_model=list[SavedPartyOut], summary="List saved suppliers or customers")
+def list_parties(role: str | None = Query(None, pattern="^(supplier|customer)$"), db: Session = Depends(get_db)):
+    stmt = select(SavedParty)
+    if role:
+        stmt = stmt.where(SavedParty.role == role)
+    rows = db.scalars(stmt.order_by(SavedParty.name.asc())).all()
+    return [SavedPartyOut.model_validate(r) for r in rows]
+
+
+@router.post("/parties", response_model=SavedPartyOut, status_code=201, summary="Save a supplier or customer profile")
+def create_party(body: SavedPartyIn, db: Session = Depends(get_db)):
+    party = SavedParty(
+        role=body.role,
+        name=body.name.strip(),
+        details=body.details.strip() if body.details else None,
+        default_currency=body.default_currency.upper() if body.default_currency else None,
+    )
+    db.add(party)
+    db.commit()
+    db.refresh(party)
+    return SavedPartyOut.model_validate(party)
+
+
+@router.delete("/parties/{party_id}", summary="Delete a saved supplier or customer profile")
+def delete_party(party_id: str, db: Session = Depends(get_db)):
+    party = db.get(SavedParty, party_id)
+    if party is None:
+        raise HTTPException(404, "Saved party not found")
+    db.delete(party)
+    db.commit()
+    return {"deleted": party_id}
+
+
+# ---------------- saved catalog items ----------------
+@router.get("/catalog-items", response_model=list[SavedCatalogItemOut], summary="List saved catalog line items")
+def list_catalog_items(db: Session = Depends(get_db)):
+    rows = db.scalars(select(SavedCatalogItem).order_by(SavedCatalogItem.description.asc())).all()
+    return [SavedCatalogItemOut.model_validate(r) for r in rows]
+
+
+@router.post("/catalog-items", response_model=SavedCatalogItemOut, status_code=201, summary="Save a reusable line item")
+def create_catalog_item(body: SavedCatalogItemIn, db: Session = Depends(get_db)):
+    item = SavedCatalogItem(
+        description=body.description.strip(),
+        default_quantity=body.default_quantity,
+        unit_price=body.unit_price,
+        currency=body.currency.upper() if body.currency else None,
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return SavedCatalogItemOut.model_validate(item)
+
+
+@router.delete("/catalog-items/{item_id}", summary="Delete a saved catalog line item")
+def delete_catalog_item(item_id: str, db: Session = Depends(get_db)):
+    item = db.get(SavedCatalogItem, item_id)
+    if item is None:
+        raise HTTPException(404, "Saved catalog item not found")
+    db.delete(item)
+    db.commit()
+    return {"deleted": item_id}

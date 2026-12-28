@@ -65,6 +65,7 @@ class Document(Base):
     mime_type: Mapped[str] = mapped_column(String(128))
     size_bytes: Mapped[int] = mapped_column(Integer)
     sha256: Mapped[str] = mapped_column(String(64), index=True)
+    doc_role: Mapped[str] = mapped_column(String(24), default="invoice", index=True)  # invoice | purchase_order | receipt
     status: Mapped[str] = mapped_column(String(16), default=DocStatus.queued.value, index=True)
     progress: Mapped[float] = mapped_column(Float, default=0.0)
     page_count: Mapped[int | None] = mapped_column(Integer)
@@ -248,5 +249,48 @@ class SavedInvoiceTemplate(Base):
     design_config: Mapped[dict] = mapped_column(JSON, default=dict)
     custom_html: Mapped[str | None] = mapped_column(Text)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+
+class ThreeWayMatch(Base):
+    """Enterprise 3-way AP match: Purchase Order vs Delivery Receipt vs Vendor Invoice."""
+
+    __tablename__ = "three_way_matches"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    po_document_id: Mapped[str] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    receipt_document_id: Mapped[str] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    invoice_document_id: Mapped[str] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(16))  # approved | variance | blocked
+    summary: Mapped[dict] = mapped_column(JSON)
+    result: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class SavedParty(Base):
+    """Reusable supplier or customer profile for 1-click autofill in /create."""
+
+    __tablename__ = "saved_parties"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    role: Mapped[str] = mapped_column(String(16), index=True)  # supplier | customer
+    name: Mapped[str] = mapped_column(String(512))
+    details: Mapped[str | None] = mapped_column(Text)
+    default_currency: Mapped[str | None] = mapped_column(String(3))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+
+class SavedCatalogItem(Base):
+    """Reusable line item preset (product/service + default unit price) for /create."""
+
+    __tablename__ = "saved_catalog_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    description: Mapped[str] = mapped_column(String(500))
+    default_quantity: Mapped[Decimal] = mapped_column(Money, default=Decimal("1"))
+    unit_price: Mapped[Decimal] = mapped_column(Money)
+    currency: Mapped[str | None] = mapped_column(String(3))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)

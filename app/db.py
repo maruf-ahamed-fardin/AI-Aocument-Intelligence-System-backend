@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -24,6 +24,12 @@ def init_db() -> None:
         with engine.begin() as conn:
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(engine)
+    # Idempotent upgrade for existing databases missing documents.doc_role.
+    cols = {c["name"] for c in inspect(engine).get_columns("documents")}
+    if "doc_role" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE documents ADD COLUMN doc_role VARCHAR(24) NOT NULL DEFAULT 'invoice'"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_doc_role ON documents (doc_role)"))
     if _settings.is_postgres:
         with engine.begin() as conn:
             # Full-text index used by keyword search.

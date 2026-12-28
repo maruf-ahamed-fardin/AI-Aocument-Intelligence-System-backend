@@ -28,6 +28,7 @@ class DocumentOut(_Base):
     mime_type: str
     size_bytes: int
     sha256: str
+    doc_role: str = "invoice"
     status: str
     progress: float
     page_count: int | None
@@ -253,3 +254,152 @@ class StatsOut(BaseModel):
     invoices_needing_review: int
     open_issues: int
     avg_processing_ms: float | None
+
+
+class DocumentRolePatch(BaseModel):
+    doc_role: str = Field(..., pattern="^(invoice|purchase_order|receipt)$")
+
+
+# ---------------- analytics ----------------
+class CurrencyTotalOut(BaseModel):
+    currency: str
+    total: str
+    subtotal: str
+    tax: str
+    invoice_count: int
+
+
+class MonthlySpendOut(BaseModel):
+    month: str
+    currency: str
+    total: str
+    invoice_count: int
+
+
+class SupplierSpendOut(BaseModel):
+    supplier_name: str
+    currency: str
+    total: str
+    invoice_count: int
+    share_pct: float
+
+
+class IssueCodeCountOut(BaseModel):
+    code: str
+    severity: str
+    count: int
+
+
+class AnalyticsOut(BaseModel):
+    available_currencies: list[str]
+    active_currency: str | None
+    totals_by_currency: list[CurrencyTotalOut]
+    document_count: int
+    invoice_count: int
+    ok_count: int
+    approved_count: int
+    needs_review_count: int
+    auto_pass_rate: float
+    avg_processing_ms: float | None
+    monthly_spend: list[MonthlySpendOut]
+    top_suppliers: list[SupplierSpendOut]
+    issues_by_code: list[IssueCodeCountOut]
+    status_breakdown: dict[str, int]
+
+
+# ---------------- copilot / chat ----------------
+class ChatTurnIn(BaseModel):
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str = Field(..., max_length=4000)
+
+
+class ChatRequestIn(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    history: list[ChatTurnIn] = Field(default_factory=list, max_length=20)
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+
+
+class CopilotCitationOut(BaseModel):
+    document_id: str
+    filename: str
+    invoice_id: str | None = None
+    invoice_number: str | None = None
+    supplier_name: str | None = None
+    total: str | None = None
+    currency: str | None = None
+    page_number: int | None = None
+    snippet: str | None = None
+
+
+class CopilotMetricOut(BaseModel):
+    label: str
+    value: str
+
+
+class ChatResponseOut(BaseModel):
+    answer: str
+    mode: str  # gemini | fallback
+    citations: list[CopilotCitationOut]
+    summary_metrics: list[CopilotMetricOut]
+    follow_ups: list[str]
+
+
+# ---------------- 3-way matching ----------------
+class ThreeWayMatchIn(BaseModel):
+    po_document_id: str
+    receipt_document_id: str
+    invoice_document_id: str
+
+
+class ThreeWayMatchOut(BaseModel):
+    id: str
+    po_document_id: str
+    receipt_document_id: str
+    invoice_document_id: str
+    status: str  # approved | variance | blocked
+    summary: dict
+    result: dict
+    created_at: datetime
+
+
+# ---------------- saved directory (parties & catalog) ----------------
+class SavedPartyIn(BaseModel):
+    role: str = Field(..., pattern="^(supplier|customer)$")
+    name: str = Field(..., min_length=1, max_length=512)
+    details: str | None = Field(default=None, max_length=1000)
+    default_currency: str | None = Field(default=None, min_length=3, max_length=3)
+
+
+class SavedPartyOut(_Base):
+    id: str
+    role: str
+    name: str
+    details: str | None = None
+    default_currency: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SavedCatalogItemIn(BaseModel):
+    description: str = Field(..., min_length=1, max_length=500)
+    default_quantity: Decimal = Field(default=Decimal("1"), gt=0)
+    unit_price: Decimal = Field(..., ge=0)
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+
+
+class SavedCatalogItemOut(_Base):
+    id: str
+    description: str
+    default_quantity: Decimal
+    unit_price: Decimal
+    currency: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    @field_serializer("default_quantity")
+    def _q(self, v):
+        return f"{Decimal(str(v)).normalize():f}"
+
+    @field_serializer("unit_price")
+    def _p(self, v):
+        return _money(Decimal(str(v)))
