@@ -1,7 +1,8 @@
 """Spend analytics aggregation (exact Decimal, multi-currency safe) and CSV/Excel export."""
 import csv
 import io
-from collections import Counter, defaultdict
+from collections import Counter
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from openpyxl import Workbook
@@ -10,7 +11,17 @@ from openpyxl.utils import get_column_letter
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import Document, Invoice, InvoiceStatus, ValidationIssue
+from app.models import (
+    Correction,
+    CrossVerification,
+    Document,
+    Invoice,
+    InvoiceStatus,
+    SavedCatalogItem,
+    SavedInvoiceTemplate,
+    SavedParty,
+    ThreeWayMatch,
+)
 from app.services.search import Filters, _invoice_query
 
 ZERO = Decimal("0.00")
@@ -23,6 +34,14 @@ def _d(val: Decimal | None) -> Decimal:
 
 def _fmt(val: Decimal) -> str:
     return f"{val.quantize(Q2)}"
+
+
+def _iso_utc(dt: datetime | None) -> str:
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def compute_analytics(
@@ -94,15 +113,33 @@ def compute_analytics(
         else []
     )
 
+    # Document-level breakdowns (workspace wide)
+    all_doc_status_rows = db.execute(select(Document.status, func.count()).group_by(Document.status)).all()
+    documents_by_status = {str(k): int(v) for k, v in all_doc_status_rows if k}
+    total_workspace_docs = sum(documents_by_status.values())
+
+    all_doc_type_rows = db.execute(select(Document.file_type, func.count()).group_by(Document.file_type)).all()
+    documents_by_type = [
+        {
+            "file_type": str(ft),
+            "count": int(cnt),
+            "share_pct": round((int(cnt) / total_workspace_docs) * 100, 1) if total_workspace_docs else 0.0,
+        }
+        for ft, cnt in sorted(all_doc_type_rows, key=lambda kv: (-int(kv[1]), str(kv[0])))
+    ]
+
+    all_doc_role_rows = db.execute(select(Document.doc_role, func.count()).group_by(Document.doc_role)).all()
+    documents_by_role = {str(k or "invoice"): int(v) for k, v in all_doc_role_rows}
+
     doc_ids = {doc.id for _, doc in scoped_rows}
-    document_count = len(doc_ids) if (date_from or date_to or currency) else (
-        db.scalar(select(func.count()).select_from(Document)) or 0
-    )
+    document_count = len(doc_ids) if (date_from or date_to or currency) else total_workspace_docs
 
     status_counts: Counter[str] = Counter()
+    extraction_counts: Counter[str] = Counter()
     issue_counts: Counter[tuple[str, str]] = Counter()
     for inv, _ in scoped_rows:
         status_counts[inv.status] += 1
+        extraction_counts[inv.extraction_method or "llm"] += 1
         for iss in inv.issues:
             issue_counts[(iss.code, iss.severity)] += 1
 
@@ -119,9 +156,10 @@ def compute_analytics(
     else:
         avg_processing_ms = (sum(proc_times) / len(proc_times)) if proc_times else None
 
-    # Monthly spend trend (single active currency).
+    # Monthly spend trend & leaderboards (single active currency).
     monthly_map: dict[str, dict[str, Decimal | int]] = {}
     supplier_map: dict[str, dict[str, Decimal | int]] = {}
+    customer_map: dict[str, dict[str, Decimal | int]] = {}
     active_total_sum = Decimal("0")
 
     for inv, _ in chart_rows:
@@ -136,6 +174,11 @@ def compute_analytics(
         sb = supplier_map.setdefault(sup, {"total": Decimal("0"), "count": 0})
         sb["total"] = Decimal(sb["total"]) + amt
         sb["count"] = int(sb["count"]) + 1
+
+        cust = (inv.customer_name or "Unknown customer").strip()
+        cb = customer_map.setdefault(cust, {"total": Decimal("0"), "count": 0})
+        cb["total"] = Decimal(cb["total"]) + amt
+        cb["count"] = int(cb["count"]) + 1
 
     monthly_spend = [
         {
@@ -162,10 +205,134 @@ def compute_analytics(
             "share_pct": share,
         })
 
+    top_customers = []
+    for cust, vals in sorted(
+        customer_map.items(),
+        key=lambda kv: (-Decimal(kv[1]["total"]), -int(kv[1]["count"]), kv[0].lower()),
+    )[:8]:
+        ctotal = Decimal(vals["total"])
+        share = round(float((ctotal / active_total_sum) * 100), 1) if active_total_sum > 0 else 0.0
+        top_customers.append({
+            "customer_name": cust,
+            "currency": active_currency or "USD",
+            "total": _fmt(ctotal),
+            "invoice_count": int(vals["count"]),
+            "share_pct": share,
+        })
+
     issues_by_code = [
         {"code": code, "severity": severity, "count": count}
         for (code, severity), count in sorted(issue_counts.items(), key=lambda kv: (-kv[1], kv[0][0]))
     ]
+
+    # Verification stats (2-way cross-verify + 3-way AP match)
+    cv_rows = db.execute(select(CrossVerification.status, func.count()).group_by(CrossVerification.status)).all()
+    cv_map = {str(k): int(v) for k, v in cv_rows}
+    tw_rows = db.execute(select(ThreeWayMatch.status, func.count()).group_by(ThreeWayMatch.status)).all()
+    tw_map = {str(k): int(v) for k, v in tw_rows}
+    verification_stats = {
+        "two_way_total": sum(cv_map.values()),
+        "two_way_matches": cv_map.get("match", 0),
+        "two_way_mismatches": cv_map.get("mismatch", 0),
+        "three_way_total": sum(tw_map.values()),
+        "three_way_approved": tw_map.get("approved", 0),
+        "three_way_variance": tw_map.get("variance", 0),
+        "three_way_blocked": tw_map.get("blocked", 0),
+    }
+
+    # Directory & studio stats
+    saved_templates = db.scalar(select(func.count()).select_from(SavedInvoiceTemplate)) or 0
+    saved_suppliers = db.scalar(
+        select(func.count()).select_from(SavedParty).where(SavedParty.role == "supplier")
+    ) or 0
+    saved_customers = db.scalar(
+        select(func.count()).select_from(SavedParty).where(SavedParty.role == "customer")
+    ) or 0
+    catalog_items = db.scalar(select(func.count()).select_from(SavedCatalogItem)) or 0
+    directory_stats = {
+        "saved_templates": int(saved_templates),
+        "saved_suppliers": int(saved_suppliers),
+        "saved_customers": int(saved_customers),
+        "catalog_items": int(catalog_items),
+    }
+
+    # Recent invoices ledger (latest 10 scoped)
+    recent_sorted = sorted(
+        scoped_rows,
+        key=lambda pair: (_iso_utc(pair[0].created_at), pair[0].invoice_date or ""),
+        reverse=True,
+    )[:10]
+    recent_invoices = [
+        {
+            "id": inv.id,
+            "document_id": doc.id,
+            "filename": doc.filename,
+            "doc_role": doc.doc_role or "invoice",
+            "invoice_number": inv.invoice_number,
+            "invoice_date": inv.invoice_date,
+            "supplier_name": inv.supplier_name,
+            "customer_name": inv.customer_name,
+            "subtotal": _fmt(_d(inv.subtotal)) if inv.subtotal is not None else None,
+            "tax": _fmt(_d(inv.tax)) if inv.tax is not None else None,
+            "total": _fmt(_d(inv.total)) if inv.total is not None else None,
+            "currency": inv.currency,
+            "status": inv.status,
+            "issue_count": len(inv.issues),
+            "extraction_method": inv.extraction_method or "llm",
+        }
+        for inv, doc in recent_sorted
+    ]
+
+    # Unified recent activity feed (latest 10 events)
+    activity_pool: list[tuple[str, dict]] = []
+    for doc in db.scalars(select(Document).order_by(Document.created_at.desc()).limit(6)).all():
+        ts = _iso_utc(doc.created_at)
+        activity_pool.append((ts, {
+            "kind": "upload",
+            "title": f"Uploaded {doc.filename}",
+            "subtitle": f"{doc.file_type.upper()} · {doc.doc_role.replace('_', ' ')}",
+            "status": doc.status,
+            "href": f"/documents/{doc.id}",
+            "created_at": ts,
+        }))
+    for corr, inv in db.execute(
+        select(Correction, Invoice)
+        .join(Invoice, Invoice.id == Correction.invoice_id)
+        .order_by(Correction.created_at.desc())
+        .limit(5)
+    ).all():
+        ts = _iso_utc(corr.created_at)
+        label = "Approved invoice" if corr.field == "status" and corr.new_value == "approved" else f"Edited {corr.field}"
+        activity_pool.append((ts, {
+            "kind": "approval" if corr.field == "status" and corr.new_value == "approved" else "correction",
+            "title": f"{label} ({inv.invoice_number or 'Invoice'})",
+            "subtitle": f"by {corr.reviewer}" if corr.reviewer else (f"{corr.old_value or '—'} → {corr.new_value or '—'}"),
+            "status": "approved" if corr.new_value == "approved" else "info",
+            "href": f"/documents/{inv.document_id}",
+            "created_at": ts,
+        }))
+    for cv in db.scalars(select(CrossVerification).order_by(CrossVerification.created_at.desc()).limit(4)).all():
+        ts = _iso_utc(cv.created_at)
+        activity_pool.append((ts, {
+            "kind": "two_way",
+            "title": "2-Way comparison completed",
+            "subtitle": f"{cv.summary.get('matches', 0)} agree · {cv.summary.get('mismatches', 0)} differ",
+            "status": cv.status,
+            "href": "/cross-verify",
+            "created_at": ts,
+        }))
+    for tw in db.scalars(select(ThreeWayMatch).order_by(ThreeWayMatch.created_at.desc()).limit(4)).all():
+        ts = _iso_utc(tw.created_at)
+        activity_pool.append((ts, {
+            "kind": "three_way",
+            "title": "3-Way AP match completed",
+            "subtitle": f"PO {tw.summary.get('po_total') or '—'} vs Inv {tw.summary.get('invoice_total') or '—'}",
+            "status": tw.status,
+            "href": "/cross-verify",
+            "created_at": ts,
+        }))
+    activity_pool.sort(key=lambda pair: pair[0], reverse=True)
+    recent_activity = [item for _, item in activity_pool[:10]]
 
     return {
         "available_currencies": available_currencies,
@@ -180,8 +347,17 @@ def compute_analytics(
         "avg_processing_ms": round(avg_processing_ms, 1) if avg_processing_ms is not None else None,
         "monthly_spend": monthly_spend,
         "top_suppliers": top_suppliers,
+        "top_customers": top_customers,
         "issues_by_code": issues_by_code,
         "status_breakdown": dict(status_counts),
+        "documents_by_status": documents_by_status,
+        "documents_by_type": documents_by_type,
+        "documents_by_role": documents_by_role,
+        "extraction_methods": dict(extraction_counts),
+        "verification_stats": verification_stats,
+        "directory_stats": directory_stats,
+        "recent_invoices": recent_invoices,
+        "recent_activity": recent_activity,
     }
 
 

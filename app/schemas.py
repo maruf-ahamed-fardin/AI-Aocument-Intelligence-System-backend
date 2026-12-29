@@ -290,6 +290,64 @@ class IssueCodeCountOut(BaseModel):
     count: int
 
 
+class FileTypeCountOut(BaseModel):
+    file_type: str
+    count: int
+    share_pct: float
+
+
+class CustomerSpendOut(BaseModel):
+    customer_name: str
+    currency: str
+    total: str
+    invoice_count: int
+    share_pct: float
+
+
+class VerificationStatsOut(BaseModel):
+    two_way_total: int = 0
+    two_way_matches: int = 0
+    two_way_mismatches: int = 0
+    three_way_total: int = 0
+    three_way_approved: int = 0
+    three_way_variance: int = 0
+    three_way_blocked: int = 0
+
+
+class DirectoryStatsOut(BaseModel):
+    saved_templates: int = 0
+    saved_suppliers: int = 0
+    saved_customers: int = 0
+    catalog_items: int = 0
+
+
+class RecentInvoiceOut(BaseModel):
+    id: str
+    document_id: str
+    filename: str
+    doc_role: str = "invoice"
+    invoice_number: str | None = None
+    invoice_date: str | None = None
+    supplier_name: str | None = None
+    customer_name: str | None = None
+    subtotal: str | None = None
+    tax: str | None = None
+    total: str | None = None
+    currency: str | None = None
+    status: str
+    issue_count: int = 0
+    extraction_method: str = "llm"
+
+
+class ActivityItemOut(BaseModel):
+    kind: str  # upload | correction | approval | two_way | three_way
+    title: str
+    subtitle: str
+    status: str
+    href: str
+    created_at: str
+
+
 class AnalyticsOut(BaseModel):
     available_currencies: list[str]
     active_currency: str | None
@@ -303,8 +361,17 @@ class AnalyticsOut(BaseModel):
     avg_processing_ms: float | None
     monthly_spend: list[MonthlySpendOut]
     top_suppliers: list[SupplierSpendOut]
+    top_customers: list[CustomerSpendOut] = Field(default_factory=list)
     issues_by_code: list[IssueCodeCountOut]
     status_breakdown: dict[str, int]
+    documents_by_status: dict[str, int] = Field(default_factory=dict)
+    documents_by_type: list[FileTypeCountOut] = Field(default_factory=list)
+    documents_by_role: dict[str, int] = Field(default_factory=dict)
+    extraction_methods: dict[str, int] = Field(default_factory=dict)
+    verification_stats: VerificationStatsOut = Field(default_factory=VerificationStatsOut)
+    directory_stats: DirectoryStatsOut = Field(default_factory=DirectoryStatsOut)
+    recent_invoices: list[RecentInvoiceOut] = Field(default_factory=list)
+    recent_activity: list[ActivityItemOut] = Field(default_factory=list)
 
 
 # ---------------- copilot / chat ----------------

@@ -137,6 +137,15 @@ class NewFeaturesTestCase(unittest.TestCase):
         self.assertEqual(by_cur["USD"]["total"], "330.00")
         self.assertEqual(by_cur["EUR"]["total"], "600.00")
         self.assertEqual(data["issues_by_code"][0]["code"], "TOTAL_MISMATCH")
+        # Executive dashboard expansion fields
+        self.assertEqual(data["documents_by_type"][0]["file_type"], "pdf")
+        self.assertEqual(data["documents_by_role"]["invoice"], 3)
+        self.assertIn("verification_stats", data)
+        self.assertIn("directory_stats", data)
+        self.assertEqual(len(data["recent_invoices"]), 3)
+        self.assertGreaterEqual(len(data["recent_activity"]), 3)
+        self.assertEqual(len(data["top_customers"]), 1)
+        self.assertEqual(data["top_customers"][0]["customer_name"], "Acme Robotics Inc.")
 
         # Export CSV
         csv_resp = self.client.get("/api/invoices/export?format=csv&currency=USD")
