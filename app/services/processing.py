@@ -321,6 +321,17 @@ def finalize(doc_id: str) -> None:
             created = doc.created_at if doc.created_at.tzinfo else doc.created_at.replace(tzinfo=timezone.utc)
             doc.processing_ms = int((datetime.now(timezone.utc) - created).total_seconds() * 1000)
             log_event(db, doc_id, "complete", "succeeded", f"status={doc.status}", attempt=attempt)
+            try:
+                from app.services.webhooks import dispatch_webhook_event
+
+                dispatch_webhook_event(db, "invoice.processed", {
+                    "document_id": doc.id,
+                    "filename": doc.filename,
+                    "status": doc.status,
+                    "invoice_count": len(extracted),
+                })
+            except Exception as wh_exc:
+                log.warning("Webhook dispatch skipped for document %s: %s", doc_id, wh_exc)
     except TransientError:
         raise  # let the worker retry
     except Exception as exc:

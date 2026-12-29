@@ -15,7 +15,8 @@ from app.config import get_settings
 from app.db import get_db
 from app.models import (
     ApprovalRule, AuditLog, CrossVerification, DocStatus, Document, Invoice, InvoiceStatus, Page,
-    SavedCatalogItem, SavedInvoiceTemplate, SavedParty, ThreeWayMatch, User, ValidationIssue, Workspace,
+    SavedCatalogItem, SavedInvoiceTemplate, SavedParty, ThreeWayMatch, User, ValidationIssue,
+    WebhookDelivery, WebhookEndpoint, Workspace,
 )
 from app.pipeline.crossverify import cross_verify
 from app.pipeline.detect import detect_file_kind
@@ -23,16 +24,19 @@ from app.pipeline.errors import PipelineError, QuotaExceededError, TransientErro
 from app.pipeline.threeway import three_way_match
 from app.schemas import (
     AIDesignIn, AIDesignOut, AnalyticsOut, AnomaliesOut, ApprovalRuleIn, ApprovalRuleOut, AuditLogOut,
-    AuthStatusOut, AuthTokenOut, ChatRequestIn, ChatResponseOut, CreateInvoiceIn, CrossVerifyIn,
+    AuthStatusOut, AuthTokenOut, BulkActionOut, BulkDocumentActionIn, BulkDocumentExportIn,
+    ChatRequestIn, ChatResponseOut, CreateInvoiceIn, CrossVerifyIn,
     CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut, DocumentRolePatch,
     InvoiceCorrection, InvoiceOut, LoginIn, PageOut, PaymentUpdateIn, PublicInvoiceOut,
     RegisterIn, ResultsOut, SavedCatalogItemIn, SavedCatalogItemOut, SavedPartyIn, SavedPartyOut,
     SavedTemplateIn, SavedTemplateOut, SavedTemplatePatch, SearchResponse, ShareLinkOut, StatsOut,
     TaxSummaryOut, TeamMemberCreateIn, TeamMemberPatchIn, ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
-    UserOut, WorkspaceOut, _effective_payment,
+    UserOut, WebhookCreateIn, WebhookDeliveryOut, WebhookEndpointOut, WebhookPatchIn, WorkspaceOut,
+    _effective_payment,
 )
 from app.security import require_api_key
 from app.services import processing
+from app.services.accounting import export_accounting_csv, export_selected_documents
 from app.services.analytics import compute_analytics, export_invoices
 from app.services.auth import (
     SESSION_COOKIE, auth_is_enforced, create_access_token, evaluate_approval_rule,
@@ -46,6 +50,10 @@ from app.services.invoice_pdf import _apply_pdf_watermark, render_invoice_pdf
 from app.services.review import apply_correction
 from app.services.search import Filters, search
 from app.services.tax_report import compute_tax_summary, export_tax_summary_pdf, export_tax_summary_xlsx
+from app.services.webhooks import (
+    WEBHOOK_EVENTS, dispatch_webhook_event, generate_webhook_secret, mask_secret,
+    send_test_webhook, validate_webhook_url,
+)
 from app.storage import LocalStorage, get_storage
 
 auth_router = APIRouter(prefix="/api/auth", dependencies=[Depends(require_api_key)], tags=["auth"])
@@ -512,6 +520,18 @@ def correct_invoice(
         inv.id,
         f"{inv.invoice_number or inv.id} ({inv.currency or ''} {inv.total or ''})".strip(),
     )
+    if body.approve:
+        try:
+            dispatch_webhook_event(db, "invoice.approved", {
+                "invoice_id": inv.id,
+                "document_id": inv.document_id,
+                "invoice_number": inv.invoice_number,
+                "supplier_name": inv.supplier_name,
+                "currency": inv.currency,
+                "total": str(inv.total) if inv.total is not None else None,
+            })
+        except Exception:
+            pass
     db.commit()
     db.refresh(inv)
     return inv
@@ -967,6 +987,19 @@ def update_invoice_payment(
         db, user, "payment_update", "invoice", inv.id,
         f"{inv.invoice_number or inv.id}: {inv.payment_status}, paid={inv.amount_paid}, due={inv.due_date}",
     )
+    if inv.payment_status == "paid":
+        try:
+            dispatch_webhook_event(db, "invoice.paid", {
+                "invoice_id": inv.id,
+                "document_id": inv.document_id,
+                "invoice_number": inv.invoice_number,
+                "supplier_name": inv.supplier_name,
+                "currency": inv.currency,
+                "total": str(inv.total) if inv.total is not None else None,
+                "amount_paid": str(inv.amount_paid) if inv.amount_paid is not None else None,
+            })
+        except Exception:
+            pass
     db.commit()
     db.refresh(inv)
     return InvoiceOut.model_validate(inv)
@@ -1107,3 +1140,287 @@ def export_tax_summary(
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------------- bulk document actions & accounting sync ----------------
+def _wh_out(ep: WebhookEndpoint, reveal_secret: bool = False) -> WebhookEndpointOut:
+    return WebhookEndpointOut(
+        id=ep.id,
+        name=ep.name,
+        url=ep.url,
+        secret_preview=mask_secret(ep.secret),
+        secret=ep.secret if reveal_secret else None,
+        events=list(ep.events or []),
+        enabled=ep.enabled,
+        created_at=ep.created_at,
+        updated_at=ep.updated_at,
+    )
+
+
+@router.post("/documents/bulk", response_model=BulkActionOut,
+             summary="Bulk approve, mark paid, or delete multiple documents")
+def bulk_document_action(
+    body: BulkDocumentActionIn,
+    user: User | None = Depends(require_roles("admin", "accountant")),
+    db: Session = Depends(get_db),
+):
+    ids = list(dict.fromkeys(body.document_ids))
+    docs = db.scalars(
+        select(Document)
+        .options(selectinload(Document.invoices).selectinload(Invoice.issues))
+        .where(Document.id.in_(ids))
+    ).all()
+    affected = 0
+    skipped = 0
+    errors: list[str] = []
+    now = datetime.now(timezone.utc)
+
+    if body.action == "approve":
+        ws_id = user.workspace_id if user is not None else None
+        for doc in docs:
+            if not doc.invoices:
+                skipped += 1
+                errors.append(f"{doc.filename}: no extracted invoices")
+                continue
+            for inv in doc.invoices:
+                rule_check = evaluate_approval_rule(db, ws_id, inv.total, inv.currency, len(inv.issues))
+                if user is not None and user.role != "admin" and rule_check["requires_admin"]:
+                    skipped += 1
+                    errors.append(
+                        f"Invoice {inv.invoice_number or doc.filename} exceeds threshold; Admin approval required"
+                    )
+                    continue
+                inv.status = InvoiceStatus.approved.value
+                affected += 1
+                try:
+                    dispatch_webhook_event(db, "invoice.approved", {
+                        "invoice_id": inv.id,
+                        "document_id": doc.id,
+                        "invoice_number": inv.invoice_number,
+                        "supplier_name": inv.supplier_name,
+                        "currency": inv.currency,
+                        "total": str(inv.total) if inv.total is not None else None,
+                    })
+                except Exception:
+                    pass
+            if all(i.status in (InvoiceStatus.approved.value, InvoiceStatus.ok.value) for i in doc.invoices):
+                doc.status = DocStatus.completed.value
+        record_audit(db, user, "bulk_approve", "document", None, f"approved={affected}, skipped={skipped}")
+
+    elif body.action == "mark_paid":
+        for doc in docs:
+            if not doc.invoices:
+                skipped += 1
+                continue
+            for inv in doc.invoices:
+                inv.payment_status = "paid"
+                if inv.total is not None:
+                    inv.amount_paid = inv.total
+                inv.paid_at = now
+                affected += 1
+                try:
+                    dispatch_webhook_event(db, "invoice.paid", {
+                        "invoice_id": inv.id,
+                        "document_id": doc.id,
+                        "invoice_number": inv.invoice_number,
+                        "supplier_name": inv.supplier_name,
+                        "currency": inv.currency,
+                        "total": str(inv.total) if inv.total is not None else None,
+                        "amount_paid": str(inv.amount_paid) if inv.amount_paid is not None else None,
+                    })
+                except Exception:
+                    pass
+        record_audit(db, user, "bulk_mark_paid", "document", None, f"paid={affected}, skipped={skipped}")
+
+    elif body.action == "delete":
+        storage = get_storage()
+        for doc in docs:
+            try:
+                storage.delete(doc.stored_path)
+            except Exception:
+                pass
+            db.delete(doc)
+            affected += 1
+        record_audit(db, user, "bulk_delete", "document", None, f"deleted={affected}")
+
+    db.commit()
+    return BulkActionOut(
+        action=body.action,
+        requested=len(ids),
+        affected=affected,
+        skipped=skipped,
+        errors=errors,
+    )
+
+
+@router.post("/documents/bulk-export",
+             summary="Export selected documents as Excel, CSV, QuickBooks Bills CSV, or Xero Bills CSV")
+def bulk_document_export(body: BulkDocumentExportIn, db: Session = Depends(get_db)):
+    ids = list(dict.fromkeys(body.document_ids))
+    payload, media_type, filename = export_selected_documents(db, ids, body.format)
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/accounting/export",
+            summary="Export invoices as QuickBooks Online or Xero Bills CSV")
+def accounting_export(
+    format_: str = Query("quickbooks_csv", alias="format", pattern="^(quickbooks_csv|xero_csv)$"),
+    currency: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    db: Session = Depends(get_db),
+):
+    payload, media_type, filename = export_accounting_csv(
+        db, format_, currency=currency, date_from=date_from, date_to=date_to
+    )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------- outbound webhooks ----------------
+def _clean_events(events: list[str]) -> list[str]:
+    allowed = set(WEBHOOK_EVENTS) | {"*"}
+    cleaned = [e.strip() for e in events if e.strip() in allowed]
+    if not cleaned:
+        raise HTTPException(422, f"Select at least one valid event: {', '.join(WEBHOOK_EVENTS)}")
+    return list(dict.fromkeys(cleaned))
+
+
+@router.get("/webhooks", response_model=list[WebhookEndpointOut],
+            summary="List configured outbound webhook endpoints",
+            dependencies=[Depends(require_roles("admin", "accountant"))])
+def list_webhooks(db: Session = Depends(get_db)):
+    rows = db.scalars(select(WebhookEndpoint).order_by(WebhookEndpoint.created_at.desc())).all()
+    return [_wh_out(r) for r in rows]
+
+
+@router.post("/webhooks", response_model=WebhookEndpointOut, status_code=201,
+             summary="Register an outbound HMAC-signed webhook endpoint")
+def create_webhook(
+    body: WebhookCreateIn,
+    user: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    try:
+        url = validate_webhook_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    events = _clean_events(body.events)
+    secret = body.secret.strip() if body.secret and body.secret.strip() else generate_webhook_secret()
+    ep = WebhookEndpoint(
+        name=body.name.strip(),
+        url=url,
+        secret=secret,
+        events=events,
+        enabled=body.enabled,
+    )
+    db.add(ep)
+    db.flush()
+    record_audit(db, user, "webhook_create", "webhook", ep.id, f"{ep.name} -> {ep.url}")
+    db.commit()
+    db.refresh(ep)
+    return _wh_out(ep, reveal_secret=True)
+
+
+@router.patch("/webhooks/{endpoint_id}", response_model=WebhookEndpointOut,
+              summary="Update or toggle an outbound webhook endpoint")
+def update_webhook(
+    endpoint_id: str,
+    body: WebhookPatchIn,
+    user: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    ep = db.get(WebhookEndpoint, endpoint_id)
+    if ep is None:
+        raise HTTPException(404, "Webhook endpoint not found")
+    if body.name is not None:
+        ep.name = body.name.strip()
+    if body.url is not None:
+        try:
+            ep.url = validate_webhook_url(body.url)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    if body.events is not None:
+        ep.events = _clean_events(body.events)
+    if body.enabled is not None:
+        ep.enabled = body.enabled
+    record_audit(db, user, "webhook_update", "webhook", ep.id, f"{ep.name} enabled={ep.enabled}")
+    db.commit()
+    db.refresh(ep)
+    return _wh_out(ep)
+
+
+@router.delete("/webhooks/{endpoint_id}", summary="Delete an outbound webhook endpoint")
+def delete_webhook(
+    endpoint_id: str,
+    user: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    ep = db.get(WebhookEndpoint, endpoint_id)
+    if ep is None:
+        raise HTTPException(404, "Webhook endpoint not found")
+    name = ep.name
+    db.delete(ep)
+    record_audit(db, user, "webhook_delete", "webhook", endpoint_id, f"Deleted webhook {name}")
+    db.commit()
+    return {"deleted": endpoint_id}
+
+
+@router.post("/webhooks/{endpoint_id}/test", response_model=WebhookDeliveryOut,
+             summary="Send a signed test ping to an outbound webhook endpoint")
+def test_webhook(
+    endpoint_id: str,
+    user: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    ep = db.get(WebhookEndpoint, endpoint_id)
+    if ep is None:
+        raise HTTPException(404, "Webhook endpoint not found")
+    delivery = send_test_webhook(db, ep)
+    record_audit(db, user, "webhook_test", "webhook", ep.id, f"status={delivery.status_code}, ok={delivery.ok}")
+    db.commit()
+    db.refresh(delivery)
+    return WebhookDeliveryOut(
+        id=delivery.id,
+        endpoint_id=delivery.endpoint_id,
+        endpoint_name=ep.name,
+        event=delivery.event,
+        status_code=delivery.status_code,
+        ok=delivery.ok,
+        error=delivery.error,
+        duration_ms=delivery.duration_ms,
+        created_at=delivery.created_at,
+    )
+
+
+@router.get("/webhooks/deliveries", response_model=list[WebhookDeliveryOut],
+            summary="List recent outbound webhook delivery attempts",
+            dependencies=[Depends(require_roles("admin", "accountant"))])
+def list_webhook_deliveries(limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(WebhookDelivery, WebhookEndpoint.name)
+        .join(WebhookEndpoint, WebhookEndpoint.id == WebhookDelivery.endpoint_id)
+        .order_by(WebhookDelivery.created_at.desc())
+        .limit(limit)
+    ).all()
+    return [
+        WebhookDeliveryOut(
+            id=d.id,
+            endpoint_id=d.endpoint_id,
+            endpoint_name=name,
+            event=d.event,
+            status_code=d.status_code,
+            ok=d.ok,
+            error=d.error,
+            duration_ms=d.duration_ms,
+            created_at=d.created_at,
+        )
+        for d, name in rows
+    ]

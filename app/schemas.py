@@ -752,3 +752,63 @@ class TaxSummaryOut(BaseModel):
     by_supplier: list[TaxSupplierRowOut] = Field(default_factory=list)
     by_month: list[TaxMonthRowOut] = Field(default_factory=list)
     invoices: list[TaxInvoiceRowOut] = Field(default_factory=list)
+
+
+# ---------------- bulk actions & webhooks ----------------
+class BulkDocumentActionIn(BaseModel):
+    document_ids: list[str] = Field(..., min_length=1, max_length=100)
+    action: str = Field(..., pattern="^(approve|mark_paid|delete)$")
+
+
+class BulkDocumentExportIn(BaseModel):
+    document_ids: list[str] = Field(..., min_length=1, max_length=100)
+    format: str = Field(default="xlsx", pattern="^(xlsx|csv|quickbooks_csv|xero_csv)$")
+
+
+class BulkActionOut(BaseModel):
+    action: str
+    requested: int
+    affected: int
+    skipped: int
+    errors: list[str] = Field(default_factory=list)
+
+
+class WebhookCreateIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=128)
+    url: str = Field(..., min_length=8, max_length=1024)
+    secret: str | None = Field(default=None, max_length=128)
+    events: list[str] = Field(
+        default_factory=lambda: ["invoice.processed", "invoice.approved", "invoice.paid"]
+    )
+    enabled: bool = True
+
+
+class WebhookPatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=128)
+    url: str | None = Field(default=None, min_length=8, max_length=1024)
+    events: list[str] | None = None
+    enabled: bool | None = None
+
+
+class WebhookEndpointOut(BaseModel):
+    id: str
+    name: str
+    url: str
+    secret_preview: str
+    secret: str | None = None
+    events: list[str] = Field(default_factory=list)
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class WebhookDeliveryOut(BaseModel):
+    id: int
+    endpoint_id: str
+    endpoint_name: str | None = None
+    event: str
+    status_code: int | None = None
+    ok: bool
+    error: str | None = None
+    duration_ms: int | None = None
+    created_at: datetime
