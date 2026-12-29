@@ -22,13 +22,13 @@ from app.pipeline.detect import detect_file_kind
 from app.pipeline.errors import PipelineError, QuotaExceededError, TransientError
 from app.pipeline.threeway import three_way_match
 from app.schemas import (
-    AIDesignIn, AIDesignOut, AnalyticsOut, ApprovalRuleIn, ApprovalRuleOut, AuditLogOut,
+    AIDesignIn, AIDesignOut, AnalyticsOut, AnomaliesOut, ApprovalRuleIn, ApprovalRuleOut, AuditLogOut,
     AuthStatusOut, AuthTokenOut, ChatRequestIn, ChatResponseOut, CreateInvoiceIn, CrossVerifyIn,
     CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut, DocumentRolePatch,
     InvoiceCorrection, InvoiceOut, LoginIn, PageOut, PaymentUpdateIn, PublicInvoiceOut,
     RegisterIn, ResultsOut, SavedCatalogItemIn, SavedCatalogItemOut, SavedPartyIn, SavedPartyOut,
     SavedTemplateIn, SavedTemplateOut, SavedTemplatePatch, SearchResponse, ShareLinkOut, StatsOut,
-    TeamMemberCreateIn, TeamMemberPatchIn, ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
+    TaxSummaryOut, TeamMemberCreateIn, TeamMemberPatchIn, ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
     UserOut, WorkspaceOut, _effective_payment,
 )
 from app.security import require_api_key
@@ -40,10 +40,12 @@ from app.services.auth import (
     verify_password,
 )
 from app.services.copilot import ask_copilot
+from app.services.fraud import scan_workspace_anomalies
 from app.services.invoice_designer import generate_ai_invoice_design
 from app.services.invoice_pdf import _apply_pdf_watermark, render_invoice_pdf
 from app.services.review import apply_correction
 from app.services.search import Filters, search
+from app.services.tax_report import compute_tax_summary, export_tax_summary_pdf, export_tax_summary_xlsx
 from app.storage import LocalStorage, get_storage
 
 auth_router = APIRouter(prefix="/api/auth", dependencies=[Depends(require_api_key)], tags=["auth"])
@@ -1056,4 +1058,52 @@ def download_public_invoice_pdf(token: str, db: Session = Depends(get_db)):
         content=data,
         media_type=doc.mime_type,
         headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+    )
+
+
+# ---------------- fraud guard & tax/vat summary reports ----------------
+@router.get("/anomalies", response_model=AnomaliesOut,
+            summary="Detect duplicate/near-duplicate invoices and historical price spikes")
+def list_anomalies(
+    currency: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    db: Session = Depends(get_db),
+):
+    return scan_workspace_anomalies(db, currency=currency, date_from=date_from, date_to=date_to)
+
+
+@router.get("/reports/tax-summary", response_model=TaxSummaryOut,
+            summary="Compute currency-isolated monthly and supplier-wise Tax & VAT summary")
+def get_tax_summary(
+    currency: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    db: Session = Depends(get_db),
+):
+    return compute_tax_summary(db, date_from=date_from, date_to=date_to, currency=currency)
+
+
+@router.get("/reports/tax-summary/export",
+            summary="Export Tax & VAT Summary Report as vector A4 PDF or styled Excel workbook")
+def export_tax_summary(
+    format_: str = Query("pdf", alias="format", pattern="^(pdf|xlsx)$"),
+    currency: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    db: Session = Depends(get_db),
+):
+    summary = compute_tax_summary(db, date_from=date_from, date_to=date_to, currency=currency)
+    if format_ == "xlsx":
+        payload = export_tax_summary_xlsx(summary)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        filename = f"docdesk-tax-summary-{summary['active_currency'].lower()}.xlsx"
+    else:
+        payload = export_tax_summary_pdf(summary)
+        media_type = "application/pdf"
+        filename = f"docdesk-tax-summary-{summary['active_currency'].lower()}.pdf"
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

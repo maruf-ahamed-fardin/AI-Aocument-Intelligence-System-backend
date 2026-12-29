@@ -10,7 +10,7 @@ REQUIRED_WARNING = ["customer_name", "currency"]
 KEY_FIELDS = ["invoice_number", "invoice_date", "supplier_name", "customer_name", "subtotal", "tax", "total",
               "currency"]
 REVIEW_WARNINGS = {"LOW_CONFIDENCE", "UNGROUNDED_VALUE", "AMBIGUOUS_CURRENCY", "UNKNOWN_CURRENCY",
-                   "TAX_RATE_IMPLAUSIBLE", "MISSING_FIELD"}
+                   "TAX_RATE_IMPLAUSIBLE", "MISSING_FIELD", "POSSIBLE_DUPLICATE", "PRICE_SPIKE"}
 
 
 @dataclass

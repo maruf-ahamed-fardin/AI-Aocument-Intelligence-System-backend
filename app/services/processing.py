@@ -27,6 +27,7 @@ from app.pipeline.pdf import is_scanned, open_pdf, page_text, render_page
 from app.pipeline.segment import segment_pages
 from app.pipeline.spreadsheet import map_invoices, read_spreadsheet, sheet_to_text
 from app.pipeline.validate import needs_review, validate_invoice
+from app.services.fraud import near_duplicate_issues, price_spike_issues
 from app.storage import get_storage
 
 log = logging.getLogger(__name__)
@@ -258,6 +259,15 @@ def finalize(doc_id: str) -> None:
                 issues += [i.as_dict() for i in validate_invoice(ex.values, ex.line_items, ex.confidence)]
                 issues += duplicate_issues(db, doc_id, ex.values.get("invoice_number"),
                                            ex.values.get("supplier_name"), batch_keys, idx)
+                issues += near_duplicate_issues(
+                    db, doc_id, ex.values.get("supplier_name"), ex.values.get("total"),
+                    ex.values.get("currency"), ex.values.get("invoice_date"),
+                    ex.values.get("invoice_number"),
+                )
+                issues += price_spike_issues(
+                    db, doc_id, ex.values.get("supplier_name"), ex.values.get("currency"),
+                    ex.line_items, ex.values.get("total"),
+                )
                 if duplicate_of:
                     issues.append({"code": "DUPLICATE_FILE", "field": None, "severity": "error",
                                    "message": f"The same file was already uploaded (document {duplicate_of})"})

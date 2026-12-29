@@ -663,3 +663,92 @@ class SavedCatalogItemOut(_Base):
     @field_serializer("unit_price")
     def _p(self, v):
         return _money(Decimal(str(v)))
+
+
+# ---------------- fraud guard & tax/vat reports ----------------
+class AnomalyItemOut(BaseModel):
+    id: str
+    kind: str  # duplicate | near_duplicate | price_spike
+    severity: str  # error | warning
+    document_id: str
+    invoice_id: str
+    filename: str
+    invoice_number: str | None = None
+    invoice_date: str | None = None
+    supplier_name: str | None = None
+    currency: str | None = None
+    amount: str
+    baseline_amount: str | None = None
+    delta_pct: float | None = None
+    related_document_id: str | None = None
+    related_invoice_number: str | None = None
+    item_description: str | None = None
+    message: str
+
+
+class AnomaliesOut(BaseModel):
+    total_count: int
+    near_duplicate_count: int
+    price_spike_count: int
+    items: list[AnomalyItemOut] = Field(default_factory=list)
+
+
+class TaxCurrencySummaryOut(BaseModel):
+    currency: str
+    invoice_count: int
+    taxed_invoice_count: int
+    subtotal: str
+    tax: str
+    total: str
+    effective_tax_rate_pct: str
+
+
+class TaxSupplierRowOut(BaseModel):
+    supplier_name: str
+    invoice_count: int
+    subtotal: str
+    tax: str
+    total: str
+    effective_tax_rate_pct: str
+
+
+class TaxMonthRowOut(BaseModel):
+    month: str
+    invoice_count: int
+    subtotal: str
+    tax: str
+    total: str
+    effective_tax_rate_pct: str
+
+
+class TaxInvoiceRowOut(BaseModel):
+    id: str
+    document_id: str
+    filename: str
+    invoice_number: str | None = None
+    invoice_date: str | None = None
+    supplier_name: str
+    currency: str
+    subtotal: str
+    tax: str
+    total: str
+    effective_tax_rate_pct: str
+    status: str
+    payment_status: str
+
+
+class TaxSummaryOut(BaseModel):
+    date_from: str | None = None
+    date_to: str | None = None
+    available_currencies: list[str] = Field(default_factory=list)
+    active_currency: str
+    invoice_count: int
+    taxed_invoice_count: int
+    subtotal: str
+    tax: str
+    total: str
+    effective_tax_rate_pct: str
+    by_currency: list[TaxCurrencySummaryOut] = Field(default_factory=list)
+    by_supplier: list[TaxSupplierRowOut] = Field(default_factory=list)
+    by_month: list[TaxMonthRowOut] = Field(default_factory=list)
+    invoices: list[TaxInvoiceRowOut] = Field(default_factory=list)
