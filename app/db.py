@@ -30,6 +30,25 @@ def init_db() -> None:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE documents ADD COLUMN doc_role VARCHAR(24) NOT NULL DEFAULT 'invoice'"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_doc_role ON documents (doc_role)"))
+    # Idempotent upgrade for existing databases missing invoice payment & share columns.
+    inv_cols = {c["name"] for c in inspect(engine).get_columns("invoices")}
+    inv_alters = [
+        ("due_date", "ALTER TABLE invoices ADD COLUMN due_date VARCHAR(10)"),
+        ("payment_status", "ALTER TABLE invoices ADD COLUMN payment_status VARCHAR(16) NOT NULL DEFAULT 'unpaid'"),
+        ("amount_paid", "ALTER TABLE invoices ADD COLUMN amount_paid NUMERIC(18, 4) NOT NULL DEFAULT 0"),
+        ("paid_at", "ALTER TABLE invoices ADD COLUMN paid_at DATETIME"),
+        ("share_token", "ALTER TABLE invoices ADD COLUMN share_token VARCHAR(64)"),
+    ]
+    missing_inv = [stmt for col, stmt in inv_alters if col not in inv_cols]
+    if missing_inv:
+        with engine.begin() as conn:
+            for stmt in missing_inv:
+                if "paid_at" in stmt and _settings.is_postgres:
+                    stmt = "ALTER TABLE invoices ADD COLUMN paid_at TIMESTAMPTZ"
+                conn.execute(text(stmt))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_invoices_due_date ON invoices (due_date)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_invoices_payment_status ON invoices (payment_status)"))
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_invoices_share_token ON invoices (share_token)"))
     if _settings.is_postgres:
         with engine.begin() as conn:
             # Full-text index used by keyword search.

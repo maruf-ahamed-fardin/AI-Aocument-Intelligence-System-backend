@@ -2,7 +2,7 @@
 import csv
 import io
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from openpyxl import Workbook
@@ -256,20 +256,66 @@ def compute_analytics(
         "catalog_items": int(catalog_items),
     }
 
+    # Payment lifecycle stats (counts across scoped_rows; exact Decimal totals in active_currency)
+    def _eff_pay(inv_obj: Invoice) -> str:
+        st = (inv_obj.payment_status or "unpaid").lower()
+        if st == "paid":
+            return "paid"
+        if inv_obj.due_date and inv_obj.due_date < date.today().isoformat():
+            return "overdue"
+        return st
+
+    pay_counts: Counter[str] = Counter()
+    for inv, _ in scoped_rows:
+        pay_counts[_eff_pay(inv)] += 1
+
+    collected_sum = Decimal("0")
+    outstanding_sum = Decimal("0")
+    overdue_sum = Decimal("0")
+    for inv, _ in chart_rows:
+        tot = _d(inv.total)
+        paid = _d(inv.amount_paid)
+        eff = _eff_pay(inv)
+        if eff == "paid":
+            collected_sum += tot if tot > Decimal("0") else paid
+        else:
+            collected_sum += paid
+            bal = tot - paid
+            if bal > Decimal("0"):
+                outstanding_sum += bal
+                if eff == "overdue":
+                    overdue_sum += bal
+
+    payment_stats = {
+        "unpaid_count": pay_counts.get("unpaid", 0),
+        "partial_count": pay_counts.get("partial", 0),
+        "paid_count": pay_counts.get("paid", 0),
+        "overdue_count": pay_counts.get("overdue", 0),
+        "collected_total": _fmt(collected_sum),
+        "outstanding_total": _fmt(outstanding_sum),
+        "overdue_total": _fmt(overdue_sum),
+    }
+
     # Recent invoices ledger (latest 10 scoped)
     recent_sorted = sorted(
         scoped_rows,
         key=lambda pair: (_iso_utc(pair[0].created_at), pair[0].invoice_date or ""),
         reverse=True,
     )[:10]
-    recent_invoices = [
-        {
+    recent_invoices = []
+    for inv, doc in recent_sorted:
+        paid = _d(inv.amount_paid)
+        bal = (_d(inv.total) - paid) if inv.total is not None else None
+        if bal is not None and bal < Decimal("0"):
+            bal = Decimal("0")
+        recent_invoices.append({
             "id": inv.id,
             "document_id": doc.id,
             "filename": doc.filename,
             "doc_role": doc.doc_role or "invoice",
             "invoice_number": inv.invoice_number,
             "invoice_date": inv.invoice_date,
+            "due_date": inv.due_date,
             "supplier_name": inv.supplier_name,
             "customer_name": inv.customer_name,
             "subtotal": _fmt(_d(inv.subtotal)) if inv.subtotal is not None else None,
@@ -277,11 +323,12 @@ def compute_analytics(
             "total": _fmt(_d(inv.total)) if inv.total is not None else None,
             "currency": inv.currency,
             "status": inv.status,
+            "payment_status": _eff_pay(inv),
+            "amount_paid": _fmt(paid),
+            "balance_due": _fmt(bal) if bal is not None else None,
             "issue_count": len(inv.issues),
             "extraction_method": inv.extraction_method or "llm",
-        }
-        for inv, doc in recent_sorted
-    ]
+        })
 
     # Unified recent activity feed (latest 10 events)
     activity_pool: list[tuple[str, dict]] = []
@@ -356,6 +403,7 @@ def compute_analytics(
         "extraction_methods": dict(extraction_counts),
         "verification_stats": verification_stats,
         "directory_stats": directory_stats,
+        "payment_stats": payment_stats,
         "recent_invoices": recent_invoices,
         "recent_activity": recent_activity,
     }

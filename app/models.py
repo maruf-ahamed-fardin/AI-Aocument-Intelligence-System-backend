@@ -147,6 +147,11 @@ class Invoice(Base):
     extraction_method: Mapped[str] = mapped_column(String(16))  # llm | spreadsheet | heuristic
     status: Mapped[str] = mapped_column(String(16), default=InvoiceStatus.ok.value, index=True)
     corrected: Mapped[bool] = mapped_column(Boolean, default=False)
+    due_date: Mapped[str | None] = mapped_column(String(10), index=True)  # ISO yyyy-mm-dd
+    payment_status: Mapped[str] = mapped_column(String(16), default="unpaid", index=True)  # unpaid | partial | paid
+    amount_paid: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    share_token: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
 
@@ -294,3 +299,62 @@ class SavedCatalogItem(Base):
     currency: Mapped[str | None] = mapped_column(String(3))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+
+class Workspace(Base):
+    """Multi-user tenant workspace."""
+
+    __tablename__ = "workspaces"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(160))
+    slug: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class User(Base):
+    """Workspace member with RBAC role (admin | accountant | viewer)."""
+
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    full_name: Mapped[str] = mapped_column(String(160))
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(24), default="accountant", index=True)  # admin | accountant | viewer
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ApprovalRule(Base):
+    """Amount-based auto-approval & admin sign-off thresholds."""
+
+    __tablename__ = "approval_rules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    currency: Mapped[str] = mapped_column(String(8), default="*", index=True)  # "*" or 3-letter ISO
+    auto_approve_max_amount: Mapped[Decimal | None] = mapped_column(Money)
+    require_admin_above: Mapped[Decimal | None] = mapped_column(Money)
+    require_zero_issues: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+
+class AuditLog(Base):
+    """Immutable audit trail for authentication, team changes, rules, and approvals."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    user_email: Mapped[str | None] = mapped_column(String(255))
+    action: Mapped[str] = mapped_column(String(48), index=True)
+    resource_type: Mapped[str] = mapped_column(String(32))
+    resource_id: Mapped[str | None] = mapped_column(String(64))
+    detail: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, index=True)

@@ -1,43 +1,153 @@
 """REST API routes."""
 import hashlib
 import re
+import secrets
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.db import get_db
 from app.models import (
-    CrossVerification, DocStatus, Document, Invoice, InvoiceStatus, Page,
-    SavedCatalogItem, SavedInvoiceTemplate, SavedParty, ThreeWayMatch, ValidationIssue,
+    ApprovalRule, AuditLog, CrossVerification, DocStatus, Document, Invoice, InvoiceStatus, Page,
+    SavedCatalogItem, SavedInvoiceTemplate, SavedParty, ThreeWayMatch, User, ValidationIssue, Workspace,
 )
 from app.pipeline.crossverify import cross_verify
 from app.pipeline.detect import detect_file_kind
 from app.pipeline.errors import PipelineError, QuotaExceededError, TransientError
 from app.pipeline.threeway import three_way_match
 from app.schemas import (
-    AIDesignIn, AIDesignOut, AnalyticsOut, ChatRequestIn, ChatResponseOut, CreateInvoiceIn,
-    CrossVerifyIn, CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut, DocumentRolePatch,
-    InvoiceCorrection, InvoiceOut, PageOut, ResultsOut, SavedCatalogItemIn, SavedCatalogItemOut,
-    SavedPartyIn, SavedPartyOut, SavedTemplateIn, SavedTemplateOut, SavedTemplatePatch,
-    SearchResponse, StatsOut, ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
+    AIDesignIn, AIDesignOut, AnalyticsOut, ApprovalRuleIn, ApprovalRuleOut, AuditLogOut,
+    AuthStatusOut, AuthTokenOut, ChatRequestIn, ChatResponseOut, CreateInvoiceIn, CrossVerifyIn,
+    CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut, DocumentRolePatch,
+    InvoiceCorrection, InvoiceOut, LoginIn, PageOut, PaymentUpdateIn, PublicInvoiceOut,
+    RegisterIn, ResultsOut, SavedCatalogItemIn, SavedCatalogItemOut, SavedPartyIn, SavedPartyOut,
+    SavedTemplateIn, SavedTemplateOut, SavedTemplatePatch, SearchResponse, ShareLinkOut, StatsOut,
+    TeamMemberCreateIn, TeamMemberPatchIn, ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
+    UserOut, WorkspaceOut, _effective_payment,
 )
 from app.security import require_api_key
 from app.services import processing
 from app.services.analytics import compute_analytics, export_invoices
+from app.services.auth import (
+    SESSION_COOKIE, auth_is_enforced, create_access_token, evaluate_approval_rule,
+    get_optional_user, hash_password, record_audit, require_auth, require_roles, slugify,
+    verify_password,
+)
 from app.services.copilot import ask_copilot
 from app.services.invoice_designer import generate_ai_invoice_design
-from app.services.invoice_pdf import render_invoice_pdf
+from app.services.invoice_pdf import _apply_pdf_watermark, render_invoice_pdf
 from app.services.review import apply_correction
 from app.services.search import Filters, search
 from app.storage import LocalStorage, get_storage
 
-router = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
+auth_router = APIRouter(prefix="/api/auth", dependencies=[Depends(require_api_key)], tags=["auth"])
+share_router = APIRouter(prefix="/api/share", tags=["share"])
+router = APIRouter(prefix="/api", dependencies=[Depends(require_api_key), Depends(require_auth)])
 CHUNK = 1024 * 1024
+
+
+# ---------------- auth routes (public) ----------------
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=max(1, get_settings().auth_token_expire_hours) * 3600,
+        path="/",
+    )
+
+
+@auth_router.get("/status", response_model=AuthStatusOut, summary="Check whether login is configured and active")
+def auth_status(user: User | None = Depends(get_optional_user), db: Session = Depends(get_db)):
+    has_users = (db.scalar(select(func.count()).select_from(User)) or 0) > 0
+    ws = db.get(Workspace, user.workspace_id) if user is not None else None
+    return AuthStatusOut(
+        auth_enforced=auth_is_enforced(db),
+        has_users=has_users,
+        authenticated=user is not None,
+        user=UserOut.model_validate(user) if user else None,
+        workspace=WorkspaceOut.model_validate(ws) if ws else None,
+    )
+
+
+@auth_router.post("/register", response_model=AuthTokenOut, status_code=201,
+                  summary="Initial setup: create the first Workspace & Admin user")
+def register_first_admin(body: RegisterIn, response: Response, db: Session = Depends(get_db)):
+    existing = db.scalar(select(func.count()).select_from(User)) or 0
+    if existing > 0:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Workspace already configured. Ask an Admin to invite you from Settings -> Team.",
+        )
+    email = body.email.strip().lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(422, "Please provide a valid email address.")
+    ws_name = body.workspace_name.strip()
+    ws = Workspace(name=ws_name, slug=slugify(ws_name))
+    db.add(ws)
+    db.flush()
+    user = User(
+        workspace_id=ws.id,
+        email=email,
+        full_name=body.full_name.strip(),
+        password_hash=hash_password(body.password),
+        role="admin",
+        is_active=True,
+        last_login_at=datetime.now(timezone.utc),
+    )
+    db.add(user)
+    db.flush()
+    record_audit(db, user, "register", "workspace", ws.id, f"Created workspace '{ws.name}' and initial Admin")
+    db.commit()
+    db.refresh(user)
+    db.refresh(ws)
+    token = create_access_token(user)
+    _set_session_cookie(response, token)
+    return AuthTokenOut(
+        access_token=token,
+        user=UserOut.model_validate(user),
+        workspace=WorkspaceOut.model_validate(ws),
+    )
+
+
+@auth_router.post("/login", response_model=AuthTokenOut, summary="Sign in with email and password")
+def login(body: LoginIn, response: Response, db: Session = Depends(get_db)):
+    email = body.email.strip().lower()
+    user = db.scalar(select(User).where(User.email == email))
+    if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password.")
+    user.last_login_at = datetime.now(timezone.utc)
+    record_audit(db, user, "login", "user", user.id, "Signed in")
+    db.commit()
+    db.refresh(user)
+    ws = db.get(Workspace, user.workspace_id)
+    token = create_access_token(user)
+    _set_session_cookie(response, token)
+    return AuthTokenOut(
+        access_token=token,
+        user=UserOut.model_validate(user),
+        workspace=WorkspaceOut.model_validate(ws),
+    )
+
+
+@auth_router.post("/logout", summary="Clear session cookie")
+def logout(response: Response):
+    response.delete_cookie(key=SESSION_COOKIE, path="/")
+    return {"ok": True}
+
+
+@auth_router.get("/me", response_model=UserOut, summary="Current signed-in user")
+def auth_me(user: User | None = Depends(get_optional_user)):
+    if user is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not signed in.")
+    return UserOut.model_validate(user)
 
 
 def enqueue(doc_id: str, background: BackgroundTasks) -> None:
@@ -73,7 +183,8 @@ def _get_doc(db: Session, doc_id: str) -> Document:
 
 # ---------------- documents ----------------
 @router.post("/documents", response_model=list[UploadResult], status_code=status.HTTP_202_ACCEPTED,
-             summary="Upload one or more documents for processing")
+             summary="Upload one or more documents for processing",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 async def upload_documents(background: BackgroundTasks, files: list[UploadFile] = File(...),
                            db: Session = Depends(get_db)):
     s = get_settings()
@@ -144,7 +255,8 @@ def get_document(doc_id: str, db: Session = Depends(get_db)):
 
 
 @router.patch("/documents/{doc_id}/role", response_model=DocumentOut,
-              summary="Tag a document role (invoice, purchase_order, or receipt)")
+              summary="Tag a document role (invoice, purchase_order, or receipt)",
+              dependencies=[Depends(require_roles("admin", "accountant"))])
 def set_document_role(doc_id: str, body: DocumentRolePatch, db: Session = Depends(get_db)):
     doc = _get_doc(db, doc_id)
     doc.doc_role = body.doc_role
@@ -192,7 +304,8 @@ def get_file(doc_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/documents/{doc_id}/reprocess", response_model=DocumentOut, status_code=202,
-             summary="Re-run processing (e.g. after a failure)")
+             summary="Re-run processing (e.g. after a failure)",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def reprocess(doc_id: str, background: BackgroundTasks, db: Session = Depends(get_db)):
     doc = _get_doc(db, doc_id)
     if doc.status in (DocStatus.queued.value, DocStatus.processing.value) and doc.progress < 100:
@@ -205,7 +318,8 @@ def reprocess(doc_id: str, background: BackgroundTasks, db: Session = Depends(ge
 
 
 @router.post("/jobs/reprocess-failed", response_model=list[str], status_code=202,
-             summary="Re-queue every failed document")
+             summary="Re-queue every failed document",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def reprocess_failed(background: BackgroundTasks, db: Session = Depends(get_db)):
     docs = db.scalars(select(Document).where(Document.status == DocStatus.failed.value)).all()
     for doc in docs:
@@ -273,7 +387,8 @@ def list_saved_templates(db: Session = Depends(get_db)):
 
 
 @router.post("/invoice-templates", response_model=SavedTemplateOut, status_code=201,
-             summary="Save a custom invoice design")
+             summary="Save a custom invoice design",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def create_saved_template(body: SavedTemplateIn, db: Session = Depends(get_db)):
     if body.is_default:
         db.execute(update(SavedInvoiceTemplate).values(is_default=False))
@@ -291,7 +406,8 @@ def create_saved_template(body: SavedTemplateIn, db: Session = Depends(get_db)):
 
 
 @router.patch("/invoice-templates/{template_id}", response_model=SavedTemplateOut,
-              summary="Update or set default for a saved custom invoice design")
+              summary="Update or set default for a saved custom invoice design",
+              dependencies=[Depends(require_roles("admin", "accountant"))])
 def update_saved_template(template_id: str, body: SavedTemplatePatch, db: Session = Depends(get_db)):
     tpl = db.get(SavedInvoiceTemplate, template_id)
     if tpl is None:
@@ -317,7 +433,8 @@ def update_saved_template(template_id: str, body: SavedTemplatePatch, db: Sessio
     return SavedTemplateOut.model_validate(tpl)
 
 
-@router.delete("/invoice-templates/{template_id}", summary="Delete a saved custom invoice design")
+@router.delete("/invoice-templates/{template_id}", summary="Delete a saved custom invoice design",
+               dependencies=[Depends(require_roles("admin", "accountant"))])
 def delete_saved_template(template_id: str, db: Session = Depends(get_db)):
     tpl = db.get(SavedInvoiceTemplate, template_id)
     if tpl is None:
@@ -363,11 +480,36 @@ def get_invoice(invoice_id: str, db: Session = Depends(get_db)):
 
 
 @router.patch("/invoices/{invoice_id}", response_model=InvoiceOut, summary="Manual correction / approval")
-def correct_invoice(invoice_id: str, body: InvoiceCorrection, db: Session = Depends(get_db)):
+def correct_invoice(
+    invoice_id: str,
+    body: InvoiceCorrection,
+    user: User | None = Depends(require_roles("admin", "accountant")),
+    db: Session = Depends(get_db),
+):
     inv = db.get(Invoice, invoice_id)
     if inv is None:
         raise HTTPException(404, "Invoice not found")
+    if body.approve:
+        rule_check = evaluate_approval_rule(
+            db, user.workspace_id if user else None, inv.total, inv.currency, len(inv.issues)
+        )
+        if rule_check["requires_admin"] and user is not None and user.role != "admin":
+            cur_label = rule_check["currency"] or inv.currency or ""
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                f"Approval blocked by rule: invoices above {cur_label} {rule_check['admin_threshold']} require Admin approval.",
+            )
+    if user is not None and not body.reviewer:
+        body = body.model_copy(update={"reviewer": user.full_name})
     apply_correction(db, inv, body)
+    record_audit(
+        db,
+        user,
+        "invoice_approve" if body.approve else "invoice_edit",
+        "invoice",
+        inv.id,
+        f"{inv.invoice_number or inv.id} ({inv.currency or ''} {inv.total or ''})".strip(),
+    )
     db.commit()
     db.refresh(inv)
     return inv
@@ -399,7 +541,8 @@ def _invoice_dicts(db: Session, doc_id: str) -> list[dict]:
                              "amount": li.amount} for li in i.line_items]} for i in invs]
 
 
-@router.post("/cross-verify", response_model=CrossVerifyOut, summary="Compare two processed documents")
+@router.post("/cross-verify", response_model=CrossVerifyOut, summary="Compare two processed documents",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def cross_verify_documents(body: CrossVerifyIn, db: Session = Depends(get_db)):
     left, right = _get_doc(db, body.left_document_id), _get_doc(db, body.right_document_id)
     for d in (left, right):
@@ -457,7 +600,8 @@ def chat_copilot(body: ChatRequestIn, db: Session = Depends(get_db)):
 
 # ---------------- 3-way matching ----------------
 @router.post("/three-way-match", response_model=ThreeWayMatchOut,
-             summary="Run 3-way AP match: Purchase Order vs Delivery Receipt vs Vendor Invoice")
+             summary="Run 3-way AP match: Purchase Order vs Delivery Receipt vs Vendor Invoice",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def run_three_way_match(body: ThreeWayMatchIn, db: Session = Depends(get_db)):
     po_doc = _get_doc(db, body.po_document_id)
     rec_doc = _get_doc(db, body.receipt_document_id)
@@ -500,7 +644,8 @@ def list_parties(role: str | None = Query(None, pattern="^(supplier|customer)$")
     return [SavedPartyOut.model_validate(r) for r in rows]
 
 
-@router.post("/parties", response_model=SavedPartyOut, status_code=201, summary="Save a supplier or customer profile")
+@router.post("/parties", response_model=SavedPartyOut, status_code=201, summary="Save a supplier or customer profile",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def create_party(body: SavedPartyIn, db: Session = Depends(get_db)):
     party = SavedParty(
         role=body.role,
@@ -514,7 +659,8 @@ def create_party(body: SavedPartyIn, db: Session = Depends(get_db)):
     return SavedPartyOut.model_validate(party)
 
 
-@router.delete("/parties/{party_id}", summary="Delete a saved supplier or customer profile")
+@router.delete("/parties/{party_id}", summary="Delete a saved supplier or customer profile",
+               dependencies=[Depends(require_roles("admin", "accountant"))])
 def delete_party(party_id: str, db: Session = Depends(get_db)):
     party = db.get(SavedParty, party_id)
     if party is None:
@@ -531,7 +677,8 @@ def list_catalog_items(db: Session = Depends(get_db)):
     return [SavedCatalogItemOut.model_validate(r) for r in rows]
 
 
-@router.post("/catalog-items", response_model=SavedCatalogItemOut, status_code=201, summary="Save a reusable line item")
+@router.post("/catalog-items", response_model=SavedCatalogItemOut, status_code=201, summary="Save a reusable line item",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def create_catalog_item(body: SavedCatalogItemIn, db: Session = Depends(get_db)):
     item = SavedCatalogItem(
         description=body.description.strip(),
@@ -545,7 +692,8 @@ def create_catalog_item(body: SavedCatalogItemIn, db: Session = Depends(get_db))
     return SavedCatalogItemOut.model_validate(item)
 
 
-@router.delete("/catalog-items/{item_id}", summary="Delete a saved catalog line item")
+@router.delete("/catalog-items/{item_id}", summary="Delete a saved catalog line item",
+               dependencies=[Depends(require_roles("admin", "accountant"))])
 def delete_catalog_item(item_id: str, db: Session = Depends(get_db)):
     item = db.get(SavedCatalogItem, item_id)
     if item is None:
@@ -557,7 +705,8 @@ def delete_catalog_item(item_id: str, db: Session = Depends(get_db)):
 
 # ---------------- ai invoice designer ----------------
 @router.post("/invoice-templates/ai-design", response_model=AIDesignOut,
-             summary="Generate or refine an A4 invoice HTML template using the backend Gemini API")
+             summary="Generate or refine an A4 invoice HTML template using the backend Gemini API",
+             dependencies=[Depends(require_roles("admin", "accountant"))])
 def ai_design_invoice_template(body: AIDesignIn):
     try:
         result = generate_ai_invoice_design(
@@ -574,3 +723,337 @@ def ai_design_invoice_template(body: AIDesignIn):
     except TransientError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
     return AIDesignOut.model_validate(result)
+
+
+# ---------------- team management (RBAC) ----------------
+@router.get("/team/members", response_model=list[UserOut], summary="List workspace team members")
+def list_team_members(user: User | None = Depends(require_auth), db: Session = Depends(get_db)):
+    stmt = select(User)
+    if user is not None:
+        stmt = stmt.where(User.workspace_id == user.workspace_id)
+    rows = db.scalars(stmt.order_by(User.created_at.asc())).all()
+    return [UserOut.model_validate(r) for r in rows]
+
+
+@router.post("/team/members", response_model=UserOut, status_code=201, summary="Add a new workspace member")
+def create_team_member(
+    body: TeamMemberCreateIn,
+    admin: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    if admin is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Set up an Admin account first before inviting members.")
+    email = body.email.strip().lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(422, "Please provide a valid email address.")
+    if db.scalar(select(User.id).where(User.email == email)) is not None:
+        raise HTTPException(409, "A user with this email already exists.")
+    member = User(
+        workspace_id=admin.workspace_id,
+        email=email,
+        full_name=body.full_name.strip(),
+        password_hash=hash_password(body.password),
+        role=body.role,
+        is_active=True,
+    )
+    db.add(member)
+    db.flush()
+    record_audit(db, admin, "invite_user", "user", member.id, f"Added {member.email} as {member.role}")
+    db.commit()
+    db.refresh(member)
+    return UserOut.model_validate(member)
+
+
+@router.patch("/team/members/{user_id}", response_model=UserOut, summary="Update member role or status")
+def update_team_member(
+    user_id: str,
+    body: TeamMemberPatchIn,
+    admin: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    if admin is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Set up an Admin account first.")
+    target = db.get(User, user_id)
+    if target is None or target.workspace_id != admin.workspace_id:
+        raise HTTPException(404, "Team member not found.")
+    removing_admin = (
+        target.role == "admin"
+        and target.is_active
+        and ((body.role is not None and body.role != "admin") or body.is_active is False)
+    )
+    if removing_admin:
+        active_admins = db.scalar(
+            select(func.count()).select_from(User).where(
+                User.workspace_id == admin.workspace_id, User.role == "admin", User.is_active.is_(True)
+            )
+        ) or 0
+        if active_admins <= 1:
+            raise HTTPException(409, "Cannot demote or deactivate the last active Admin.")
+    if body.full_name is not None:
+        target.full_name = body.full_name.strip()
+    if body.role is not None:
+        target.role = body.role
+    if body.is_active is not None:
+        target.is_active = body.is_active
+    if body.password is not None:
+        target.password_hash = hash_password(body.password)
+    record_audit(db, admin, "update_user", "user", target.id, f"Updated {target.email} (role={target.role}, active={target.is_active})")
+    db.commit()
+    db.refresh(target)
+    return UserOut.model_validate(target)
+
+
+@router.delete("/team/members/{user_id}", summary="Remove a team member")
+def delete_team_member(
+    user_id: str,
+    admin: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    if admin is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Set up an Admin account first.")
+    if admin.id == user_id:
+        raise HTTPException(409, "You cannot delete your own signed-in account.")
+    target = db.get(User, user_id)
+    if target is None or target.workspace_id != admin.workspace_id:
+        raise HTTPException(404, "Team member not found.")
+    if target.role == "admin" and target.is_active:
+        active_admins = db.scalar(
+            select(func.count()).select_from(User).where(
+                User.workspace_id == admin.workspace_id, User.role == "admin", User.is_active.is_(True)
+            )
+        ) or 0
+        if active_admins <= 1:
+            raise HTTPException(409, "Cannot delete the last active Admin.")
+    email = target.email
+    db.delete(target)
+    record_audit(db, admin, "delete_user", "user", user_id, f"Removed {email}")
+    db.commit()
+    return {"deleted": user_id}
+
+
+# ---------------- approval threshold rules ----------------
+@router.get("/approval-rules", response_model=list[ApprovalRuleOut], summary="List approval threshold rules")
+def list_approval_rules(user: User | None = Depends(require_auth), db: Session = Depends(get_db)):
+    stmt = select(ApprovalRule)
+    if user is not None:
+        stmt = stmt.where(ApprovalRule.workspace_id == user.workspace_id)
+    rows = db.scalars(stmt.order_by(ApprovalRule.currency.asc())).all()
+    return [ApprovalRuleOut.model_validate(r) for r in rows]
+
+
+@router.post("/approval-rules", response_model=ApprovalRuleOut, summary="Create or update an approval rule")
+def upsert_approval_rule(
+    body: ApprovalRuleIn,
+    admin: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    if admin is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Set up an Admin account first to configure approval rules.")
+    cur = body.currency.strip().upper()
+    if cur != "*" and (len(cur) != 3 or not cur.isalpha()):
+        raise HTTPException(422, "Currency must be '*' (all currencies) or a 3-letter ISO code like BDT or USD.")
+    existing = db.scalar(
+        select(ApprovalRule).where(ApprovalRule.workspace_id == admin.workspace_id, ApprovalRule.currency == cur)
+    )
+    if existing is not None:
+        existing.auto_approve_max_amount = body.auto_approve_max_amount
+        existing.require_admin_above = body.require_admin_above
+        existing.require_zero_issues = body.require_zero_issues
+        existing.enabled = body.enabled
+        rule = existing
+    else:
+        rule = ApprovalRule(
+            workspace_id=admin.workspace_id,
+            currency=cur,
+            auto_approve_max_amount=body.auto_approve_max_amount,
+            require_admin_above=body.require_admin_above,
+            require_zero_issues=body.require_zero_issues,
+            enabled=body.enabled,
+        )
+        db.add(rule)
+    db.flush()
+    record_audit(
+        db, admin, "rule_update", "approval_rule", rule.id,
+        f"{cur}: auto<={body.auto_approve_max_amount}, admin>{body.require_admin_above}, enabled={body.enabled}",
+    )
+    db.commit()
+    db.refresh(rule)
+    return ApprovalRuleOut.model_validate(rule)
+
+
+@router.delete("/approval-rules/{rule_id}", summary="Delete an approval rule")
+def delete_approval_rule(
+    rule_id: str,
+    admin: User | None = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    if admin is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Set up an Admin account first.")
+    rule = db.get(ApprovalRule, rule_id)
+    if rule is None or rule.workspace_id != admin.workspace_id:
+        raise HTTPException(404, "Approval rule not found.")
+    cur = rule.currency
+    db.delete(rule)
+    record_audit(db, admin, "rule_delete", "approval_rule", rule_id, f"Deleted rule for {cur}")
+    db.commit()
+    return {"deleted": rule_id}
+
+
+# ---------------- audit logs ----------------
+@router.get("/audit-logs", response_model=list[AuditLogOut], summary="Recent security & approval audit events")
+def list_audit_logs(
+    limit: int = Query(50, ge=1, le=200),
+    user: User | None = Depends(require_roles("admin", "accountant")),
+    db: Session = Depends(get_db),
+):
+    stmt = select(AuditLog)
+    if user is not None:
+        stmt = stmt.where(AuditLog.workspace_id == user.workspace_id)
+    rows = db.scalars(stmt.order_by(AuditLog.created_at.desc()).limit(limit)).all()
+    return [AuditLogOut.model_validate(r) for r in rows]
+
+
+# ---------------- payment lifecycle & client share portal ----------------
+@router.patch("/invoices/{invoice_id}/payment", response_model=InvoiceOut,
+              summary="Update invoice payment status, partial amount paid, or due date")
+def update_invoice_payment(
+    invoice_id: str,
+    body: PaymentUpdateIn,
+    user: User | None = Depends(require_roles("admin", "accountant")),
+    db: Session = Depends(get_db),
+):
+    inv = db.get(Invoice, invoice_id)
+    if inv is None:
+        raise HTTPException(404, "Invoice not found")
+
+    if body.due_date is not None:
+        raw_due = body.due_date.strip()
+        if raw_due == "":
+            inv.due_date = None
+        else:
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_due):
+                raise HTTPException(422, "due_date must be YYYY-MM-DD.")
+            inv.due_date = raw_due
+
+    now = datetime.now(timezone.utc)
+    if body.amount_paid is not None:
+        amt = body.amount_paid
+        inv.amount_paid = amt
+        if inv.total is not None and amt >= inv.total:
+            inv.payment_status = "paid"
+            inv.paid_at = now
+        elif amt > Decimal("0"):
+            inv.payment_status = "partial"
+            inv.paid_at = None
+        else:
+            inv.payment_status = "unpaid"
+            inv.paid_at = None
+    elif body.payment_status == "paid":
+        inv.payment_status = "paid"
+        if inv.total is not None:
+            inv.amount_paid = inv.total
+        inv.paid_at = now
+    elif body.payment_status == "unpaid":
+        inv.payment_status = "unpaid"
+        inv.amount_paid = Decimal("0")
+        inv.paid_at = None
+    elif body.payment_status == "partial":
+        inv.payment_status = "partial"
+        inv.paid_at = None
+
+    record_audit(
+        db, user, "payment_update", "invoice", inv.id,
+        f"{inv.invoice_number or inv.id}: {inv.payment_status}, paid={inv.amount_paid}, due={inv.due_date}",
+    )
+    db.commit()
+    db.refresh(inv)
+    return InvoiceOut.model_validate(inv)
+
+
+@router.post("/invoices/{invoice_id}/share", response_model=ShareLinkOut,
+             summary="Generate or retrieve a public client share link for an invoice")
+def create_share_link(
+    invoice_id: str,
+    user: User | None = Depends(require_roles("admin", "accountant")),
+    db: Session = Depends(get_db),
+):
+    inv = db.get(Invoice, invoice_id)
+    if inv is None:
+        raise HTTPException(404, "Invoice not found")
+    if not inv.share_token:
+        inv.share_token = secrets.token_urlsafe(24)
+        record_audit(db, user, "share_link_create", "invoice", inv.id, f"Created share link for {inv.invoice_number or inv.id}")
+        db.commit()
+        db.refresh(inv)
+    return ShareLinkOut(share_token=inv.share_token, invoice_id=inv.id)
+
+
+@router.delete("/invoices/{invoice_id}/share", summary="Revoke the public client share link for an invoice")
+def revoke_share_link(
+    invoice_id: str,
+    user: User | None = Depends(require_roles("admin", "accountant")),
+    db: Session = Depends(get_db),
+):
+    inv = db.get(Invoice, invoice_id)
+    if inv is None:
+        raise HTTPException(404, "Invoice not found")
+    inv.share_token = None
+    record_audit(db, user, "share_link_revoke", "invoice", inv.id, f"Revoked share link for {inv.invoice_number or inv.id}")
+    db.commit()
+    return {"revoked": invoice_id}
+
+
+def _get_shared_invoice(db: Session, token: str) -> tuple[Invoice, Document]:
+    row = db.execute(
+        select(Invoice, Document)
+        .join(Document, Document.id == Invoice.document_id)
+        .options(selectinload(Invoice.line_items))
+        .where(Invoice.share_token == token)
+    ).first()
+    if row is None:
+        raise HTTPException(404, "Shared invoice link not found or has been revoked.")
+    return row[0], row[1]
+
+
+@share_router.get("/{token}", response_model=PublicInvoiceOut, summary="Public read-only invoice view for clients")
+def get_public_invoice(token: str, db: Session = Depends(get_db)):
+    inv, doc = _get_shared_invoice(db, token)
+    paid = inv.amount_paid if inv.amount_paid is not None else Decimal("0")
+    balance = (inv.total - paid) if inv.total is not None else None
+    if balance is not None and balance < Decimal("0"):
+        balance = Decimal("0")
+    return PublicInvoiceOut(
+        id=inv.id,
+        invoice_number=inv.invoice_number,
+        invoice_date=inv.invoice_date,
+        due_date=inv.due_date,
+        supplier_name=inv.supplier_name,
+        customer_name=inv.customer_name,
+        subtotal=inv.subtotal,
+        tax=inv.tax,
+        total=inv.total,
+        currency=inv.currency,
+        payment_status=_effective_payment(inv.payment_status, inv.due_date),
+        amount_paid=paid,
+        balance_due=balance,
+        paid_at=inv.paid_at,
+        filename=doc.filename,
+        line_items=inv.line_items,
+    )
+
+
+@share_router.get("/{token}/pdf", summary="Public invoice PDF download (auto-stamps PAID when settled)")
+def download_public_invoice_pdf(token: str, db: Session = Depends(get_db)):
+    inv, doc = _get_shared_invoice(db, token)
+    storage = get_storage()
+    if not storage.exists(doc.stored_path):
+        raise HTTPException(404, "Invoice file is unavailable.")
+    data = storage.read_bytes(doc.stored_path)
+    if doc.file_type == "pdf" and inv.payment_status == "paid":
+        data = _apply_pdf_watermark(data, "PAID", 0.14, "stamp")
+    safe_filename = doc.filename.replace('"', "_")
+    return Response(
+        content=data,
+        media_type=doc.mime_type,
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+    )

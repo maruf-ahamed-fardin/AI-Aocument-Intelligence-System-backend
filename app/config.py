@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     api_key: str | None = None  # when set, every /api call needs X-API-Key
     cors_origins: str = "http://localhost:3000"
     rate_limit_per_minute: int = 120
+    auth_secret: str = "docdesk-dev-secret-change-in-production"
+    auth_token_expire_hours: int = 168  # 7 days
+    auth_required: bool = False  # auto-enforces as soon as >=1 user exists, or immediately if True
 
     # Observability
     log_format: str = "text"  # "text" or "json"

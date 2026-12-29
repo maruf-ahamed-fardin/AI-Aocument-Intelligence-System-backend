@@ -262,7 +262,6 @@ def finalize(doc_id: str) -> None:
                     issues.append({"code": "DUPLICATE_FILE", "field": None, "severity": "error",
                                    "message": f"The same file was already uploaded (document {duplicate_of})"})
                 review = needs_review(issues)
-                any_review |= review
                 inv = Invoice(document_id=doc_id, invoice_index=idx, page_start=p0, page_end=p1, sheet_name=sheet,
                               extraction_method=ex.method, field_confidence=ex.confidence, evidence=ex.evidence,
                               raw_values=ex.raw_values,
@@ -270,6 +269,20 @@ def finalize(doc_id: str) -> None:
                               **{k: ex.values.get(k) for k in ("invoice_number", "invoice_date", "supplier_name",
                                                                "customer_name", "subtotal", "tax", "total",
                                                                "currency")})
+                from app.services.auth import evaluate_approval_rule
+
+                rule_check = evaluate_approval_rule(
+                    db, None, inv.total, inv.currency, len(issues)
+                )
+                if not review and rule_check["auto_approve"]:
+                    inv.status = InvoiceStatus.approved.value
+                    log_event(
+                        db, doc_id, "auto_approve", "succeeded",
+                        f"Invoice {inv.invoice_number or idx + 1} auto-approved by threshold rule",
+                        attempt=attempt,
+                    )
+                else:
+                    any_review |= review
                 inv.line_items = [LineItem(position=li["position"], description=li.get("description"),
                                            quantity=li.get("quantity"), unit_price=li.get("unit_price"),
                                            amount=li.get("amount")) for li in ex.line_items]

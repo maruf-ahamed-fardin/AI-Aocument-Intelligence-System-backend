@@ -6,7 +6,7 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api import router
+from app.api import auth_router, router, share_router
 from app.config import get_settings
 from app.db import get_db, init_db
 from app.models import Document
@@ -37,10 +37,13 @@ app.add_middleware(RequestIdMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
+    allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "X-API-Key", "X-Request-ID"],
+    allow_headers=["Content-Type", "X-API-Key", "X-Request-ID", "Authorization"],
     expose_headers=["X-Request-ID"],
 )
+app.include_router(auth_router)
+app.include_router(share_router)
 app.include_router(router)
 
 

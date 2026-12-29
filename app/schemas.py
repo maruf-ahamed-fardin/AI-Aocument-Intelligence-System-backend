@@ -1,7 +1,16 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
+
+
+def _effective_payment(status: str | None, due_date: str | None) -> str:
+    st = (status or "unpaid").lower()
+    if st == "paid":
+        return "paid"
+    if due_date and due_date < date.today().isoformat():
+        return "overdue"
+    return st
 
 
 class _Base(BaseModel):
@@ -112,11 +121,29 @@ class InvoiceOut(_Base):
     extraction_method: str
     status: str
     corrected: bool
+    due_date: str | None = None
+    payment_status: str = "unpaid"
+    amount_paid: Decimal | None = Decimal("0")
+    balance_due: Decimal | None = None
+    paid_at: datetime | None = None
+    share_token: str | None = None
     line_items: list[LineItemOut]
     issues: list[IssueOut]
     corrections: list[CorrectionOut]
 
-    @field_serializer("subtotal", "tax", "total")
+    @model_validator(mode="after")
+    def _compute_payment(self):
+        self.payment_status = _effective_payment(self.payment_status, self.due_date)
+        paid = self.amount_paid if self.amount_paid is not None else Decimal("0")
+        self.amount_paid = paid
+        if self.total is not None:
+            diff = self.total - paid
+            self.balance_due = diff if diff > Decimal("0") else Decimal("0")
+        else:
+            self.balance_due = None
+        return self
+
+    @field_serializer("subtotal", "tax", "total", "amount_paid", "balance_due")
     def _m(self, v):
         return _money(v)
 
@@ -335,8 +362,22 @@ class RecentInvoiceOut(BaseModel):
     total: str | None = None
     currency: str | None = None
     status: str
+    due_date: str | None = None
+    payment_status: str = "unpaid"
+    amount_paid: str = "0.00"
+    balance_due: str | None = None
     issue_count: int = 0
     extraction_method: str = "llm"
+
+
+class PaymentStatsOut(BaseModel):
+    unpaid_count: int = 0
+    partial_count: int = 0
+    paid_count: int = 0
+    overdue_count: int = 0
+    collected_total: str = "0.00"
+    outstanding_total: str = "0.00"
+    overdue_total: str = "0.00"
 
 
 class ActivityItemOut(BaseModel):
@@ -370,6 +411,7 @@ class AnalyticsOut(BaseModel):
     extraction_methods: dict[str, int] = Field(default_factory=dict)
     verification_stats: VerificationStatsOut = Field(default_factory=VerificationStatsOut)
     directory_stats: DirectoryStatsOut = Field(default_factory=DirectoryStatsOut)
+    payment_stats: PaymentStatsOut = Field(default_factory=PaymentStatsOut)
     recent_invoices: list[RecentInvoiceOut] = Field(default_factory=list)
     recent_activity: list[ActivityItemOut] = Field(default_factory=list)
 
@@ -432,6 +474,141 @@ class AIDesignOut(BaseModel):
     accent_color: str
     html: str
     model: str
+
+
+# ---------------- auth, workspaces, approval rules & audit log ----------------
+class WorkspaceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    name: str
+    slug: str
+    created_at: datetime
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    workspace_id: str
+    email: str
+    full_name: str
+    role: str
+    is_active: bool
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
+class AuthStatusOut(BaseModel):
+    auth_enforced: bool
+    has_users: bool
+    authenticated: bool
+    user: UserOut | None = None
+    workspace: WorkspaceOut | None = None
+
+
+class RegisterIn(BaseModel):
+    workspace_name: str = Field(..., min_length=2, max_length=160)
+    full_name: str = Field(..., min_length=2, max_length=160)
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class LoginIn(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class AuthTokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+    workspace: WorkspaceOut
+
+
+class TeamMemberCreateIn(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=160)
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+    role: str = Field(..., pattern="^(admin|accountant|viewer)$")
+
+
+class TeamMemberPatchIn(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=160)
+    role: str | None = Field(default=None, pattern="^(admin|accountant|viewer)$")
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+class ApprovalRuleIn(BaseModel):
+    currency: str = Field(default="*", min_length=1, max_length=8)
+    auto_approve_max_amount: Decimal | None = Field(default=None, ge=0)
+    require_admin_above: Decimal | None = Field(default=None, ge=0)
+    require_zero_issues: bool = True
+    enabled: bool = True
+
+
+class ApprovalRuleOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    workspace_id: str
+    currency: str
+    auto_approve_max_amount: Decimal | None = None
+    require_admin_above: Decimal | None = None
+    require_zero_issues: bool
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+    @field_serializer("auto_approve_max_amount", "require_admin_above")
+    def _ser_money(self, v: Decimal | None) -> str | None:
+        return _money(v)
+
+
+class AuditLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    workspace_id: str | None = None
+    user_id: str | None = None
+    user_email: str | None = None
+    action: str
+    resource_type: str
+    resource_id: str | None = None
+    detail: str | None = None
+    created_at: datetime
+
+
+# ---------------- payment lifecycle & client share portal ----------------
+class PaymentUpdateIn(BaseModel):
+    payment_status: str | None = Field(default=None, pattern="^(unpaid|partial|paid)$")
+    amount_paid: Decimal | None = Field(default=None, ge=0)
+    due_date: str | None = Field(default=None, max_length=10)
+
+
+class ShareLinkOut(BaseModel):
+    share_token: str
+    invoice_id: str
+
+
+class PublicInvoiceOut(BaseModel):
+    id: str
+    invoice_number: str | None = None
+    invoice_date: str | None = None
+    due_date: str | None = None
+    supplier_name: str | None = None
+    customer_name: str | None = None
+    subtotal: Decimal | None = None
+    tax: Decimal | None = None
+    total: Decimal | None = None
+    currency: str | None = None
+    payment_status: str = "unpaid"
+    amount_paid: Decimal | None = Decimal("0")
+    balance_due: Decimal | None = None
+    paid_at: datetime | None = None
+    filename: str
+    line_items: list[LineItemOut] = Field(default_factory=list)
+
+    @field_serializer("subtotal", "tax", "total", "amount_paid", "balance_due")
+    def _ser_money(self, v):
+        return _money(v)
 
 
 class ThreeWayMatchOut(BaseModel):
