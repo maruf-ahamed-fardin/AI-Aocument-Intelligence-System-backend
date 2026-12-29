@@ -1,0 +1,101 @@
+"""AI Invoice Template Designer powered by the server-side Gemini API.
+
+Generates print-safe, table-based HTML + inline CSS templates compatible with both
+DocDesk's live browser iframe preview and PyMuPDF Story vector A4 PDF generation.
+"""
+import re
+
+from pydantic import BaseModel
+
+from app.config import get_settings
+from app.pipeline.llm import get_llm
+from app.services.invoice_pdf import sanitize_invoice_html
+
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_FENCE_RE = re.compile(r"^\s*```(?:html)?\s*|\s*```\s*$", flags=re.IGNORECASE)
+
+DESIGN_SYSTEM_PROMPT = (
+    "You are a world-class brand and invoice designer creating a crisp, agency-grade A4 invoice HTML template. "
+    "Understand prompts written in English, Banglish, or Bengali.\n\n"
+    "STRICT LAYOUT RULES (so it renders identically in browser iframes AND PyMuPDF Story PDF):\n"
+    "- Output a complete self-contained HTML5 document (`<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>...</style></head><body>...</body></html>`).\n"
+    "- Use HTML `<table>` layouts (`width:100%; border-collapse:collapse;`) and simple inline CSS ONLY.\n"
+    "- NEVER use `display:flex`, `display:grid`, `gap`, `position:fixed`, `position:absolute`, `linear-gradient`, `radial-gradient`, CSS `var(--...)`, `<script>`, `<iframe>`, `<object>`, `<embed>`, `<form>`, `<link>`, external fonts, external image URLs, or `on*` event attributes.\n"
+    "- Use only system font stacks (`Inter, Arial, Helvetica, sans-serif`, `Georgia, 'Times New Roman', serif`, or `Consolas, Menlo, monospace`).\n"
+    "- Give the outer `<body>` margin/padding `0` and wrap invoice content in a padded container (`padding:28px 32px;`) sized comfortably for A4 portrait.\n"
+    "- Ensure high text contrast, generous whitespace, clean borders, right-aligned numeric columns, and crisp visual hierarchy.\n\n"
+    "MANDATORY DYNAMIC PLACEHOLDERS (include ALL of these verbatim):\n"
+    "- `{{logo_img}}` (place near the supplier header; renders empty if no logo uploaded)\n"
+    "- `{{invoice_number}}`, `{{invoice_date}}`, `{{due_date}}`, `{{currency}}`\n"
+    "- `{{supplier_name}}`, `{{supplier_details}}`\n"
+    "- `{{customer_name}}`, `{{customer_details}}`\n"
+    "- Line items repeating block:\n"
+    "  `{{#line_items}}<tr><td>{{description}}</td><td style=\"text-align:right;\">{{quantity}}</td><td style=\"text-align:right;\">{{unit_price}}</td><td style=\"text-align:right;\">{{amount}}</td></tr>{{/line_items}}`\n"
+    "- `{{subtotal}}`, `{{tax_rate}}`, `{{tax}}`, `{{total}}`\n"
+    "- `{{notes}}`\n\n"
+    "If `CURRENT_HTML` is provided, refine ONLY the requested aspects while keeping all dynamic placeholders intact.\n\n"
+    "Return JSON matching the schema:\n"
+    "- `name`: short catchy design name (2-4 words, max 50 chars)\n"
+    "- `summary`: crisp 1-sentence description of the layout and palette (max 200 chars)\n"
+    "- `accent_color`: dominant 6-digit hex color like `#4a38f5`\n"
+    "- `html`: complete sanitized HTML document without markdown code fences."
+)
+
+
+class _AIDesignLLMOut(BaseModel):
+    name: str
+    summary: str
+    accent_color: str
+    html: str
+
+
+def generate_ai_invoice_design(
+    prompt: str,
+    style: str = "auto",
+    accent_color: str | None = None,
+    company_name: str | None = None,
+    current_html: str | None = None,
+) -> dict:
+    """Generate or refine an invoice HTML template via Gemini."""
+    client = get_llm()
+    if client is None:
+        raise RuntimeError(
+            "Gemini API key is not configured on the backend. Add GEMINI_API_KEY in backend .env."
+        )
+
+    parts = [f"USER DESIGN REQUEST:\n{prompt.strip()}"]
+    if style and style != "auto":
+        parts.append(f"PREFERRED STYLE DIRECTION: {style}")
+    if accent_color and _HEX_RE.match(accent_color.strip()):
+        parts.append(f"PREFERRED ACCENT COLOR: {accent_color.strip()}")
+    if company_name and company_name.strip():
+        parts.append(f"COMPANY NAME (use only for brand vibe; keep {{supplier_name}} placeholder!): {company_name.strip()}")
+    if current_html and current_html.strip():
+        parts.append(f"CURRENT_HTML (refine this template keeping all placeholders intact):\n{current_html.strip()}")
+
+    data = client.generate_json(
+        DESIGN_SYSTEM_PROMPT,
+        "\n\n".join(parts),
+        _AIDesignLLMOut,
+        use_cache=False,
+        temperature=0.65,
+    )
+
+    raw_html = str(data.get("html") or "").strip()
+    cleaned_html = _FENCE_RE.sub("", raw_html).strip()
+    safe_html = sanitize_invoice_html(cleaned_html)
+
+    accent = str(data.get("accent_color") or "").strip()
+    if not _HEX_RE.match(accent):
+        accent = accent_color.strip() if accent_color and _HEX_RE.match(accent_color.strip()) else "#4a38f5"
+
+    name = str(data.get("name") or "AI Custom Design").strip()[:60] or "AI Custom Design"
+    summary = str(data.get("summary") or "Custom A4 invoice template generated by AI.").strip()[:240]
+
+    return {
+        "name": name,
+        "summary": summary,
+        "accent_color": accent,
+        "html": safe_html,
+        "model": get_settings().gemini_model,
+    }

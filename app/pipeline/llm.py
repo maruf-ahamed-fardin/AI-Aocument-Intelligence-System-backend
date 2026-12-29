@@ -82,7 +82,7 @@ class LLMClient:
 
     # ---------- public API ----------
     def generate_json(self, prompt: str, text: str, schema: Any, model: str | None = None,
-                      use_cache: bool = True) -> dict:
+                      use_cache: bool = True, temperature: float = 0.0) -> dict:
         from google.genai import types
 
         model = model or self.settings.gemini_model
@@ -93,7 +93,7 @@ class LLMClient:
             return cached
 
         config = types.GenerateContentConfig(
-            temperature=0,
+            temperature=temperature,
             response_mime_type="application/json",
             response_schema=schema,
         )

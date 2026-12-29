@@ -284,6 +284,42 @@ class NewFeaturesTestCase(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/catalog-items/{cid}").status_code, 200)
         self.assertEqual(len(self.client.get("/api/catalog-items").json()), 0)
 
+    def test_ai_invoice_design_endpoint(self):
+        class FakeDesignerLLM:
+            def generate_json(self, prompt, text, schema, use_cache=False, temperature=0.0):
+                return {
+                    "name": "Royal Gold Invoice",
+                    "summary": "Navy and gold A4 invoice with clean table layout.",
+                    "accent_color": "#b45309",
+                    "html": (
+                        "<!DOCTYPE html><html><head><script>alert(1)</script></head><body>"
+                        "<table>{{#line_items}}<tr><td>{{description}}</td></tr>{{/line_items}}</table>"
+                        "<p>Total: {{total}}</p></body></html>"
+                    ),
+                }
+
+        with patch("app.services.invoice_designer.get_llm", return_value=FakeDesignerLLM()):
+            resp = self.client.post(
+                "/api/invoice-templates/ai-design",
+                json={"prompt": "Luxury navy and gold invoice design", "style": "corporate"},
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["name"], "Royal Gold Invoice")
+        self.assertEqual(body["accent_color"], "#b45309")
+        self.assertIn("summary", body)
+        self.assertIn("model", body)
+        self.assertNotIn("<script", body["html"].lower())
+        self.assertIn("{{#line_items}}", body["html"])
+        self.assertIn("{{total}}", body["html"])
+
+        with patch("app.services.invoice_designer.get_llm", return_value=None):
+            no_key = self.client.post(
+                "/api/invoice-templates/ai-design",
+                json={"prompt": "Minimal invoice"},
+            )
+        self.assertEqual(no_key.status_code, 503)
+
 
 if __name__ == "__main__":
     unittest.main()

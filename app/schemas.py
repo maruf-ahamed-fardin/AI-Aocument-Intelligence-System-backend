@@ -418,6 +418,22 @@ class ThreeWayMatchIn(BaseModel):
     invoice_document_id: str
 
 
+class AIDesignIn(BaseModel):
+    prompt: str = Field(..., min_length=3, max_length=2000)
+    style: str = Field(default="auto", max_length=40)
+    accent_color: str | None = Field(default=None, max_length=16)
+    company_name: str | None = Field(default=None, max_length=160)
+    current_html: str | None = Field(default=None, max_length=150_000)
+
+
+class AIDesignOut(BaseModel):
+    name: str
+    summary: str
+    accent_color: str
+    html: str
+    model: str
+
+
 class ThreeWayMatchOut(BaseModel):
     id: str
     po_document_id: str

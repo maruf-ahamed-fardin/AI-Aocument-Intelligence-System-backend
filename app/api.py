@@ -17,19 +17,20 @@ from app.models import (
 )
 from app.pipeline.crossverify import cross_verify
 from app.pipeline.detect import detect_file_kind
-from app.pipeline.errors import PipelineError
+from app.pipeline.errors import PipelineError, QuotaExceededError, TransientError
 from app.pipeline.threeway import three_way_match
 from app.schemas import (
-    AnalyticsOut, ChatRequestIn, ChatResponseOut, CreateInvoiceIn, CrossVerifyIn, CrossVerifyOut,
-    DocumentDetail, DocumentList, DocumentOut, DocumentRolePatch, InvoiceCorrection, InvoiceOut,
-    PageOut, ResultsOut, SavedCatalogItemIn, SavedCatalogItemOut, SavedPartyIn, SavedPartyOut,
-    SavedTemplateIn, SavedTemplateOut, SavedTemplatePatch, SearchResponse, StatsOut,
-    ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
+    AIDesignIn, AIDesignOut, AnalyticsOut, ChatRequestIn, ChatResponseOut, CreateInvoiceIn,
+    CrossVerifyIn, CrossVerifyOut, DocumentDetail, DocumentList, DocumentOut, DocumentRolePatch,
+    InvoiceCorrection, InvoiceOut, PageOut, ResultsOut, SavedCatalogItemIn, SavedCatalogItemOut,
+    SavedPartyIn, SavedPartyOut, SavedTemplateIn, SavedTemplateOut, SavedTemplatePatch,
+    SearchResponse, StatsOut, ThreeWayMatchIn, ThreeWayMatchOut, UploadResult,
 )
 from app.security import require_api_key
 from app.services import processing
 from app.services.analytics import compute_analytics, export_invoices
 from app.services.copilot import ask_copilot
+from app.services.invoice_designer import generate_ai_invoice_design
 from app.services.invoice_pdf import render_invoice_pdf
 from app.services.review import apply_correction
 from app.services.search import Filters, search
@@ -552,3 +553,24 @@ def delete_catalog_item(item_id: str, db: Session = Depends(get_db)):
     db.delete(item)
     db.commit()
     return {"deleted": item_id}
+
+
+# ---------------- ai invoice designer ----------------
+@router.post("/invoice-templates/ai-design", response_model=AIDesignOut,
+             summary="Generate or refine an A4 invoice HTML template using the backend Gemini API")
+def ai_design_invoice_template(body: AIDesignIn):
+    try:
+        result = generate_ai_invoice_design(
+            prompt=body.prompt,
+            style=body.style,
+            accent_color=body.accent_color,
+            company_name=body.company_name,
+            current_html=body.current_html,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+    except QuotaExceededError as exc:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(exc)) from exc
+    except TransientError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+    return AIDesignOut.model_validate(result)
